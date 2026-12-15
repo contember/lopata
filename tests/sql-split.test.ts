@@ -1,13 +1,24 @@
 import { describe, expect, test } from 'bun:test'
-import { mayHaveMultipleStatements, splitStatements } from '../src/bindings/sql-split'
+import { mayHaveMultipleStatements, splitStatements, stripLeadingComments } from '../src/bindings/sql-split'
 
 describe('splitStatements', () => {
-	test('splits on semicolons outside literals and comments', () => {
+	test('splits on semicolons outside literals and comments, keeping the comments', () => {
 		expect(splitStatements('SELECT \'a;b\'; -- x;y\nSELECT "c;d"; /* ; */ SELECT 3')).toEqual([
 			"SELECT 'a;b'",
-			'SELECT "c;d"',
-			'SELECT 3',
+			'-- x;y\nSELECT "c;d"',
+			'/* ; */ SELECT 3',
 		])
+	})
+
+	test('keeps comments and whitespace inside a statement verbatim', () => {
+		const create = "CREATE TABLE t ( -- a; b\n\tid INTEGER, /* c; 'd */\n\tname TEXT -- 'e\n)"
+		expect(splitStatements(`${create};\nSELECT 1`)).toEqual([create, 'SELECT 1'])
+	})
+
+	test('comment-only parts yield no statement', () => {
+		expect(splitStatements('SELECT 1; -- done\n/* end; */\n')).toEqual(['SELECT 1'])
+		expect(splitStatements('-- only; a comment')).toEqual([])
+		expect(splitStatements('SELECT 1; /* unterminated; comment')).toEqual(['SELECT 1'])
 	})
 
 	test('keeps backtick and bracket quoted names intact', () => {
@@ -33,5 +44,12 @@ describe('mayHaveMultipleStatements', () => {
 
 	test('anything after a semicolon makes it a candidate', () => {
 		expect(mayHaveMultipleStatements('SELECT 1; SELECT 2')).toBe(true)
+	})
+})
+
+describe('stripLeadingComments', () => {
+	test('drops whitespace and comments before the first token only', () => {
+		expect(stripLeadingComments('  -- a\n/* b */ SELECT 1 -- c')).toBe('SELECT 1 -- c')
+		expect(stripLeadingComments("SELECT '--'")).toBe("SELECT '--'")
 	})
 })

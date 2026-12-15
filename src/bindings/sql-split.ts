@@ -35,6 +35,10 @@ function isOpenTrigger(bare: string): boolean {
  * Split SQL text into individual statements, respecting string literals and quoted
  * identifiers (`'…'`, `"…"`, `` `…` ``, `[…]`), line comments (--), block comments,
  * and semicolons inside a trigger body.
+ *
+ * Comments stay in the statement text: SQLite stores a CREATE statement's text in
+ * sqlite_schema as given, and workerd hands it the original text. Comment-only parts
+ * yield no statement.
  */
 export function splitStatements(sql: string): string[] {
 	const statements: string[] = []
@@ -44,8 +48,7 @@ export function splitStatements(sql: string): string[] {
 	const len = sql.length
 
 	const flush = () => {
-		const trimmed = current.trim()
-		if (trimmed.length > 0) statements.push(trimmed)
+		if (bare.trim().length > 0) statements.push(current.trim())
 		current = ''
 		bare = ''
 	}
@@ -76,20 +79,21 @@ export function splitStatements(sql: string): string[] {
 
 		// Line comment --
 		if (ch === '-' && sql[i + 1] === '-') {
+			const start = i
 			i += 2
 			while (i < len && sql[i] !== '\n') i++
-			if (i < len) i++ // skip \n
-			current += ' '
+			current += sql.slice(start, i)
 			bare += ' '
 			continue
 		}
 
 		// Block comment /* ... */
 		if (ch === '/' && sql[i + 1] === '*') {
+			const start = i
 			i += 2
 			while (i + 1 < len && !(sql[i] === '*' && sql[i + 1] === '/')) i++
-			if (i + 1 < len) i += 2 // skip */
-			current += ' '
+			i = i + 1 < len ? i + 2 : len // skip */, or the rest of an unterminated comment
+			current += sql.slice(start, i)
 			bare += ' '
 			continue
 		}
@@ -107,6 +111,13 @@ export function splitStatements(sql: string): string[] {
 
 	flush()
 	return statements
+}
+
+const LEADING_COMMENTS = /^(?:\s+|--[^\n]*|\/\*[\s\S]*?(?:\*\/|$))*/
+
+/** `sql` without the whitespace and comments before its first token, e.g. to read its leading keyword. */
+export function stripLeadingComments(sql: string): string {
+	return sql.replace(LEADING_COMMENTS, '')
 }
 
 /**

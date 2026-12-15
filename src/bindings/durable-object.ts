@@ -13,7 +13,7 @@ import type { ContainerContext } from './container'
 import type { ContainerConfig } from './container'
 import type { DOAbortPolicy, DOExecutor, DOExecutorFactory } from './do-executor'
 import { NON_RPC_PROPS, wrapRpcReturnValue } from './rpc-stub'
-import { runStatements } from './sql-split'
+import { runStatements, stripLeadingComments } from './sql-split'
 import { CFWebSocket } from './websocket-pair'
 
 // --- SQL Storage Cursor ---
@@ -183,7 +183,7 @@ export class SqlStorage {
 		// RETURNING substring inside a string literal is a false positive, but a
 		// harmless one — stmt.all() still executes the statement, and rowsWritten
 		// is gated on it being a write (below), so a misdetected read reports 0.
-		const trimmed = query.trim().toUpperCase()
+		const trimmed = stripLeadingComments(query).toUpperCase()
 		const yieldsRows = trimmed.startsWith('SELECT') || trimmed.startsWith('WITH') || trimmed.startsWith('PRAGMA')
 		const hasReturning = /\bRETURNING\b/.test(trimmed)
 

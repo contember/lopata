@@ -554,6 +554,44 @@ describe('SqlStorage.exec', () => {
 		expect(sql.exec('SELECT v FROM flags').toArray()).toEqual([{ v: 0 }])
 	})
 
+	test('sqlite_schema keeps the CREATE text as given, comments included (workerd parity)', () => {
+		sql.exec(`-- users table
+CREATE TABLE users ( -- trailing ; comment
+	id INTEGER PRIMARY KEY, /* the id; really */
+	name TEXT NOT NULL -- 'quoted; text'
+);
+/* index */ CREATE INDEX users_name ON users (name /* asc */);
+CREATE TRIGGER users_ai AFTER INSERT ON users BEGIN
+	-- log it; please
+	UPDATE users SET name = name WHERE id = new.id;
+END;
+CREATE VIEW v AS SELECT id, -- id col
+  name FROM users;
+`)
+		// Recorded from workerd 1.20260219.0 (Miniflare 4.20260219.0) running the same text through ctx.storage.sql.exec().
+		expect(sql.exec("SELECT type, name, sql FROM sqlite_schema WHERE name <> 't' AND name NOT LIKE 'sqlite_%' ORDER BY name").toArray())
+			.toEqual([
+				{
+					type: 'table',
+					name: 'users',
+					sql: "CREATE TABLE users ( -- trailing ; comment\n\tid INTEGER PRIMARY KEY, /* the id; really */\n\tname TEXT NOT NULL -- 'quoted; text'\n)",
+				},
+				{
+					type: 'trigger',
+					name: 'users_ai',
+					sql: 'CREATE TRIGGER users_ai AFTER INSERT ON users BEGIN\n\t-- log it; please\n\tUPDATE users SET name = name WHERE id = new.id;\nEND',
+				},
+				{ type: 'index', name: 'users_name', sql: 'CREATE INDEX users_name ON users (name /* asc */)' },
+				{ type: 'view', name: 'v', sql: 'CREATE VIEW v AS SELECT id, -- id col\n  name FROM users' },
+			])
+	})
+
+	test('a statement after a leading comment still returns its rows', () => {
+		sql.exec('INSERT INTO t (name) VALUES (?)', 'alice')
+		expect(sql.exec('-- first\n/* then */ SELECT name FROM t').toArray()).toEqual([{ name: 'alice' }])
+		expect(sql.exec('SELECT 1; -- next\nSELECT name FROM t').toArray()).toEqual([{ name: 'alice' }])
+	})
+
 	test('a trigger body with semicolons stays one statement', () => {
 		sql.exec(`
 			CREATE TABLE log (msg TEXT);
