@@ -582,6 +582,7 @@ export class Socket {
 	#inflight: Promise<void> | null = null
 	/** UDP: settles the pending pull once its datagram, EOF or error arrived, so one receive is outstanding at a time. */
 	#pullDone: (() => void) | null = null
+	#neutered = false
 
 	constructor(transport: Transport, init: SocketInit) {
 		this.#transport = transport
@@ -608,6 +609,7 @@ export class Socket {
 				cancel: () => {
 					this.#readDone = true
 					this.#transport.pause()
+					this.#settlePull()
 				},
 			},
 			// A UDP flow pulls one datagram per waiting read, as workerd's receive() does; queued datagrams stay with the listener.
@@ -724,7 +726,8 @@ export class Socket {
 	/** The connect() handler settled: the connection is over, and late reads or writes fail as in workerd. */
 	[NEUTER](): void {
 		// A UDP socket's `closed` settles at idle EOF while its handler may still write; it ends here all the same.
-		if (this.#closedSettled && this.#protocol !== 'udp') return
+		if (this.#neutered || (this.#closedSettled && this.#protocol !== 'udp')) return
+		this.#neutered = true
 		this.#shutStreams(new TypeError(HANDLER_RETURNED))
 		this.#transport.close()
 		this.#settleClosed()
