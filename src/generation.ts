@@ -2,7 +2,7 @@ import { randomUUIDv7, type Server } from 'bun'
 import type { CrossScriptDurableObjectNamespace } from './bindings/cross-script-durable-object'
 import type { DurableObjectNamespaceImpl } from './bindings/durable-object'
 import { startCronTimer } from './bindings/scheduled'
-import { refuseConnection, type SocketInfo } from './bindings/sockets'
+import { refuseConnection, type SocketInfo, type SocketProtocol } from './bindings/sockets'
 import { type AssetRouting, assetsOnlyRejection, canServeAssets, isAssetMethod, methodNotAllowed, routeBeforeAssets } from './bindings/static-assets'
 import { CFWebSocket, type ResponseWithWebSocket } from './bindings/websocket-pair'
 import type { SqliteWorkflowBinding } from './bindings/workflow'
@@ -218,11 +218,12 @@ export class Generation {
 	 * Serve an inbound TCP connection, relayed over `port`, with the worker's connect() handler. Resolves once the
 	 * handler settled; a handler error is logged, as the connection has nobody to report it to.
 	 */
-	async callConnect(port: MessagePort, info: SocketInfo): Promise<void> {
+	async callConnect(port: MessagePort, info: SocketInfo, protocol: SocketProtocol): Promise<void> {
 		return startSpan({
 			name: 'connect',
 			kind: 'server',
 			attributes: {
+				'network.transport': protocol,
 				'net.peer.address': info.remoteAddress ?? null,
 				'net.local.address': info.localAddress ?? null,
 				'lopata.generation_id': this.id,
@@ -234,7 +235,7 @@ export class Generation {
 				return
 			}
 			try {
-				await this.threadExecutor.executeConnect(port, info)
+				await this.threadExecutor.executeConnect(port, info, undefined, undefined, protocol)
 			} catch (err) {
 				console.error('[lopata] connect handler error:', err)
 				persistError(err, 'connect', this.workerName)

@@ -10,7 +10,7 @@
 import { dirname, resolve } from 'node:path'
 import type { BrowserConfig } from '../bindings/browser'
 import { DurableObjectIdImpl } from '../bindings/durable-object'
-import { refuseConnection } from '../bindings/sockets'
+import { refuseConnection, type SocketProtocol } from '../bindings/sockets'
 import { CFWebSocket, type ResponseWithWebSocket } from '../bindings/websocket-pair'
 import { createOwnerLoaderDir, removeLoaderDir } from '../bindings/worker-loader-dirs'
 import { type CompatibilitySelection, resolveCompatibility } from '../compatibility'
@@ -564,12 +564,13 @@ export class WorkerThreadExecutor {
 		info: { remoteAddress?: string; localAddress?: string },
 		entrypoint?: string,
 		props?: Record<string, unknown>,
+		protocol: SocketProtocol = 'tcp',
 	): Promise<void> {
 		let posted = false
 		try {
 			await this._sendAndAwait(
 				this._pendingConnect,
-				(id, parent) => ({ type: 'connect', id, port, ...info, entrypoint, props, parent }),
+				(id, parent) => ({ type: 'connect', id, port, protocol, ...info, entrypoint, props, parent }),
 				() => {
 					posted = true
 				},

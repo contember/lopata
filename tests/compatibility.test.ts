@@ -7,7 +7,13 @@ import { cloudflareGlobal } from '../src/compatibility-context'
 import { loadConfig } from '../src/config'
 
 interface DatedCase {
-	key: 'deleteAllDeletesAlarm' | 'websocketCloseReasonByteLimit' | 'websocketStandardBinaryType' | 'websocketAutoReplyToClose' | 'ctxExports'
+	key:
+		| 'deleteAllDeletesAlarm'
+		| 'websocketCloseReasonByteLimit'
+		| 'websocketStandardBinaryType'
+		| 'websocketAutoReplyToClose'
+		| 'ctxExports'
+		| 'udpIngress'
 	enable: string
 	disable: string
 	before: string
@@ -49,6 +55,13 @@ const datedCases: DatedCase[] = [
 		disable: 'disable_ctx_exports',
 		before: '2025-11-16',
 		date: '2025-11-17',
+	},
+	{
+		key: 'udpIngress',
+		enable: 'udp_ingress',
+		disable: 'no_udp_ingress',
+		before: '2026-12-15',
+		date: '2026-12-16',
 	},
 ]
 

@@ -22,7 +22,7 @@ Lopata takes a different approach: it implements all Cloudflare bindings nativel
 ## Features
 
 - **All major bindings** — KV, R2, D1, Durable Objects (with SQL API and WebSocket Hibernation), Workflows, Queues, Cache, Service Bindings, Static Assets, Images, Hyperdrive, Analytics Engine, Rate Limiting, Browser Run, Containers, Scheduled (Cron), Email
-- **TCP sockets** — outbound `connect()` from `cloudflare:sockets` (TLS and `startTls()`), and inbound connections to the worker's `connect()` handler
+- **TCP sockets and UDP ingress** — outbound `connect()` from `cloudflare:sockets` (TLS and `startTls()`), inbound TCP connections and UDP flows to the worker's `connect()` handler
 - **Persistent local state** — data lives in `.lopata/` (SQLite + filesystem), survives restarts
 - **Dashboard** — browse bindings, inspect data, view request traces in real-time
 - **Vite plugin** — integrates with React Router and other Vite-based frameworks
@@ -402,6 +402,7 @@ The built-in dashboard is available at `/__dashboard` and provides:
 | **Images**           | Sharp                           | ~80%        |
 | **Hyperdrive**       | TCP via `Bun.connect()`         | Passthrough |
 | **TCP sockets**      | `Bun.connect()`, `Bun.listen()` | ~90%        |
+| **UDP ingress**      | `Bun.udpSocket()`               | Full        |
 | **Workers AI**       | Proxies to Cloudflare API       | Passthrough |
 | **Analytics Engine** | SQLite                          | Full        |
 | **Rate Limiting**    | SQLite (fixed window)           | Full        |
@@ -433,8 +434,34 @@ as `localAddress`. To accept raw TCP clients, add a listener to the wrangler con
 the client's `ip:port` and `localAddress` the listener's. The connection ends when the handler's promise settles. After a
 reload, new connections go to the new generation; open ones are dropped once the old generation's grace period (10 s) ends.
 
-Not supported: `udp` listeners (skipped with a warning), listeners in the Vite plugin, TLS on inbound connections and on
-service-binding `connect()` (`secureTransport: 'on'` is refused, `startTls()` fails), and `socket.proxyTo()`.
+A `udp` listener serves UDP ingress (compatibility date `2026-12-16` or the `udp_ingress` flag; otherwise it is skipped
+with a warning):
+
+```jsonc
+{
+	"compatibility_date": "2026-12-16",
+	"connect": [
+		{
+			"protocol": "udp",
+			"port": 9000,
+			"idle_timeout_ms": 30000,
+			"max_pending_bytes": 262144
+		}
+	],
+}
+```
+
+The datagrams of one client IP and source port form a flow, and each flow is one `connect()` call whose socket has
+`protocol: 'udp'`. Each chunk of `readable` is one datagram (`Uint8Array`, empty ones too) and each write to `writable`
+(`ArrayBuffer` or a view) sends one datagram back to that client, also from a timer with no new datagram. The flow ends when
+the handler's promise settles; its next datagram starts a new `connect()` call. A read that waits `idle_timeout_ms` (default
+30 s) after the client's last datagram ends `readable` and settles `closed`. A flow queues at most `max_pending_bytes`
+(default 256 KiB, each datagram counted with 24 bytes of overhead as in workerd) and drops what does not fit. Test it with
+`nc -u 127.0.0.1 9000`.
+
+Not supported: listeners in the Vite plugin, TLS on inbound connections and on service-binding `connect()`
+(`secureTransport: 'on'` is refused, `startTls()` fails), `socket.proxyTo()`, and outbound UDP. Local datagrams are not
+fragmented or limited to an MTU: Cloudflare drops fragmented packets, so keep payloads under 1,200 bytes.
 
 ### Browser Run
 

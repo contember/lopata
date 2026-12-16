@@ -22,6 +22,7 @@ export interface CompatibilitySelection {
 	readonly ctxExports: CompatibilityMode
 	readonly queuesJsonMessages: CompatibilityMode
 	readonly r2ListHonorInclude: CompatibilityMode
+	readonly udpIngress: CompatibilityMode
 }
 
 interface CompatibilityRule {
@@ -48,6 +49,8 @@ const rules = {
 	ctxExports: { enable: 'enable_ctx_exports', disable: 'disable_ctx_exports', date: '2025-11-17' },
 	queuesJsonMessages: { enable: 'queues_json_messages', disable: 'no_queues_json_messages', date: '2024-03-18' },
 	r2ListHonorInclude: { enable: 'r2_list_honor_include', date: '2022-08-04' },
+	// workerd v1.20261216 (cloudflare/workerd PR 8827).
+	udpIngress: { enable: 'udp_ingress', disable: 'no_udp_ingress', date: '2026-12-16' },
 } satisfies Record<string, CompatibilityRule>
 const ruleList: readonly CompatibilityRule[] = Object.values(rules)
 
@@ -120,5 +123,6 @@ export function resolveCompatibility(input: CompatibilityInput): CompatibilitySe
 		ctxExports: select(rules.ctxExports),
 		queuesJsonMessages: select(rules.queuesJsonMessages),
 		r2ListHonorInclude: select(rules.r2ListHonorInclude),
+		udpIngress: select(rules.udpIngress),
 	})
 }

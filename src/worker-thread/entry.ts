@@ -413,7 +413,7 @@ async function initRuntime(init: WorkerInitConfig) {
 							serveConnection(cmd.port, info, (socket, accept) => {
 								served = socket
 								return dispatcher.connect(socket, accept, cmd.entrypoint, cmd.props)
-							}))
+							}, cmd.protocol))
 					)
 					post({ type: 'connect-result', id: cmd.id })
 				} catch (e) {
