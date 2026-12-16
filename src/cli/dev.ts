@@ -136,7 +136,7 @@ export async function run(ctx: CliContext, args: string[]) {
 			baseUrls,
 		})
 		registry.register(mainConfig.name, mainManager, true)
-		watchers.push(startConnectListeners(mainManager))
+		watchers.push(await startConnectListeners(mainManager))
 
 		// Load auxiliary worker configs (also used for route setup)
 		const auxConfigs = new Map<string, WranglerConfig>()
@@ -168,7 +168,7 @@ export async function run(ctx: CliContext, args: string[]) {
 				baseUrls,
 			})
 			registry.register(workerDef.name, auxManager)
-			watchers.push(startConnectListeners(auxManager))
+			watchers.push(await startConnectListeners(auxManager))
 
 			// Load aux worker first so main's service bindings can resolve
 			try {
@@ -324,7 +324,7 @@ export async function run(ctx: CliContext, args: string[]) {
 			baseUrls,
 		})
 		registry.register(config.name, manager, true)
-		watchers.push(startConnectListeners(manager))
+		watchers.push(await startConnectListeners(manager))
 		const firstGen = await manager.reload()
 		console.log(`[lopata] Generation ${firstGen.id} loaded`)
 		setGenerationManager(manager)

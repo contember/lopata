@@ -196,12 +196,19 @@ export function validateConnectConfig(config: WranglerConfig): void {
 	entries.forEach((entry: unknown, i) => {
 		const path = `connect[${i}]`
 		if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) throw new TypeError(`${path} must be an object`)
-		const { protocol, port, address } = Object.fromEntries(Object.entries(entry))
+		const { protocol, port, address, idle_timeout_ms, max_pending_bytes } = Object.fromEntries(Object.entries(entry))
 		if (protocol !== 'tcp' && protocol !== 'udp') throw new TypeError(`${path}.protocol must be "tcp" or "udp"`)
 		if (typeof port !== 'number' || !Number.isInteger(port) || port < 0 || port > 65535) {
 			throw new TypeError(`${path}.port must be an integer between 0 and 65535`)
 		}
 		if (address !== undefined && typeof address !== 'string') throw new TypeError(`${path}.address must be a string`)
+		for (const [name, value] of [['idle_timeout_ms', idle_timeout_ms], ['max_pending_bytes', max_pending_bytes]] as const) {
+			if (value === undefined) continue
+			if (protocol !== 'udp') throw new TypeError(`${path}.${name} is only supported on "udp" listeners`)
+			if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+				throw new TypeError(`${path}.${name} must be an integer between 0 and 4294967295`)
+			}
+		}
 	})
 }
 

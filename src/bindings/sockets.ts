@@ -1,5 +1,6 @@
 /**
- * `cloudflare:sockets` — TCP sockets as workerd exposes them (src/workerd/api/sockets.c++).
+ * `cloudflare:sockets` — TCP sockets as workerd exposes them (src/workerd/api/sockets.c++), plus the UDP flow sockets a
+ * `connect()` handler receives from a UDP listener (`protocol: 'udp'`, one chunk per datagram).
  *
  * A {@link Socket} wraps a {@link Transport}:
  *  - {@link TcpTransport}: a real TCP connection over `Bun.connect()` / `Bun.listen()`, with TLS and STARTTLS;
@@ -11,6 +12,8 @@
 import { NativeReadableStream } from './cf-streams'
 
 export type SecureTransport = 'off' | 'on' | 'starttls'
+
+export type SocketProtocol = 'tcp' | 'udp'
 
 export interface SocketAddress {
 	hostname: string
@@ -366,8 +369,11 @@ class NoTlsTransport implements Transport {
 	}
 }
 
-/** Messages on a socket's MessagePort; both ends speak the same protocol. */
-type PortMessage =
+/**
+ * Messages on a socket's MessagePort; both ends speak the same protocol. A UDP flow's listener end (`udp-flows.ts`)
+ * speaks it too: each `ack` asks for one datagram and each `data` carries exactly one.
+ */
+export type PortMessage =
 	/** The connect() handler took the connection (sent by the accepting end). */
 	| { type: 'accept' }
 	/** No handler took the connection (sent by the accepting end, followed by closing the port). */
@@ -535,6 +541,8 @@ class PortTransport implements Transport {
 
 interface SocketInit {
 	info: SocketInfo
+	/** `udp`: value-mode streams, one chunk per datagram; `closed` settles when the flow ends. Defaults to `tcp`. */
+	protocol?: SocketProtocol
 	secureTransport: SecureTransport
 	allowHalfOpen: boolean
 	highWaterMark?: number
@@ -554,6 +562,7 @@ export class Socket {
 
 	#transport: Transport
 	#init: SocketInfo
+	#protocol: SocketProtocol
 	#secureTransport: SecureTransport
 	#allowHalfOpen: boolean
 	#domain: string | null
@@ -571,10 +580,14 @@ export class Socket {
 	#writeError: Error | null = null
 	/** The chunk the sink is writing right now; `startTls()` and `close()` wait for it. */
 	#inflight: Promise<void> | null = null
+	/** UDP: settles the pending pull once its datagram, EOF or error arrived, so one receive is outstanding at a time. */
+	#pullDone: (() => void) | null = null
+	#neutered = false
 
 	constructor(transport: Transport, init: SocketInit) {
 		this.#transport = transport
 		this.#init = init.info
+		this.#protocol = init.protocol ?? 'tcp'
 		this.#secureTransport = init.secureTransport
 		this.#allowHalfOpen = init.allowHalfOpen
 		this.#domain = init.domain
@@ -589,14 +602,18 @@ export class Socket {
 					controllers.read = controller
 				},
 				pull: () => {
-					if (!this.#readDone) this.#transport.resume()
+					if (this.#readDone) return
+					this.#transport.resume()
+					if (this.#protocol === 'udp') return new Promise<void>(resolve => this.#pullDone = resolve)
 				},
 				cancel: () => {
 					this.#readDone = true
 					this.#transport.pause()
+					this.#settlePull()
 				},
 			},
-			new CountQueuingStrategy({ highWaterMark: READABLE_HIGH_WATER_MARK }),
+			// A UDP flow pulls one datagram per waiting read, as workerd's receive() does; queued datagrams stay with the listener.
+			new CountQueuingStrategy({ highWaterMark: this.#protocol === 'udp' ? 0 : READABLE_HIGH_WATER_MARK }),
 		)
 
 		this.writable = new WritableStream<Uint8Array>(
@@ -656,6 +673,10 @@ export class Socket {
 		return this.#secureTransport
 	}
 
+	get protocol(): SocketProtocol {
+		return this.#protocol
+	}
+
 	close(): Promise<void> {
 		if (this.#closing) return this.closed
 		this.#closing = true
@@ -704,18 +725,19 @@ export class Socket {
 
 	/** The connect() handler settled: the connection is over, and late reads or writes fail as in workerd. */
 	[NEUTER](): void {
-		if (this.#closedSettled) return
+		// A UDP socket's `closed` settles at idle EOF while its handler may still write; it ends here all the same.
+		if (this.#neutered || (this.#closedSettled && this.#protocol !== 'udp')) return
+		this.#neutered = true
 		this.#shutStreams(new TypeError(HANDLER_RETURNED))
 		this.#transport.close()
 		this.#settleClosed()
 	}
 
 	async #write(chunk: unknown): Promise<void> {
-		if (!ArrayBuffer.isView(chunk)) throw new TypeError('This WritableStream only supports writing byte types.')
+		const bytes = this.#protocol === 'udp' ? datagramBytes(chunk) : streamBytes(chunk)
 		if (this.#writeError) throw this.#writeError
 		await this.opened
 		if (this.#writeError) throw this.#writeError
-		const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
 		await this.#transport.write(bytes)
 	}
 
@@ -733,12 +755,21 @@ export class Socket {
 	#onData(chunk: Uint8Array): void {
 		if (this.#readDone) return
 		this.#readController.enqueue(chunk)
+		this.#settlePull()
 		if ((this.#readController.desiredSize ?? 0) <= 0) this.#transport.pause()
+	}
+
+	#settlePull(): void {
+		const done = this.#pullDone
+		this.#pullDone = null
+		done?.()
 	}
 
 	#onEnd(): void {
 		this.#endReadable()
-		if (!this.#allowHalfOpen) void this.#closeWriteSide()
+		// The flow went idle: workerd settles a UDP socket's `closed` from read-EOF. Replies still reach the peer.
+		if (this.#protocol === 'udp') this.#settleClosed()
+		else if (!this.#allowHalfOpen) void this.#closeWriteSide()
 	}
 
 	/** `allowHalfOpen: false`: once the peer finished, finish sending what is queued and close our side too. */
@@ -774,6 +805,7 @@ export class Socket {
 		try {
 			this.#readController.close()
 		} catch {}
+		this.#settlePull()
 	}
 
 	/** End both streams: pending reads finish (or fail with `readError`), writes fail with `writeError`. */
@@ -784,6 +816,7 @@ export class Socket {
 				if (readError) this.#readController.error(readError)
 				else this.#readController.close()
 			} catch {}
+			this.#settlePull()
 		}
 		const error = writeError ?? readError ?? new TypeError(SOCKET_CLOSED)
 		this.#writeError = error
@@ -799,6 +832,18 @@ export class Socket {
 		if (error) this.#closedResolvers.reject(error)
 		else this.#closedResolvers.resolve()
 	}
+}
+
+function streamBytes(chunk: unknown): Uint8Array {
+	if (!ArrayBuffer.isView(chunk)) throw new TypeError('This WritableStream only supports writing byte types.')
+	return chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+}
+
+/** One write is one datagram (an empty one too); copied, since the caller may reuse its buffer once the write resolves. */
+function datagramBytes(chunk: unknown): Uint8Array {
+	if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk.slice(0))
+	if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength).slice()
+	throw new TypeError("This socket's writable stream only accepts ArrayBuffer or ArrayBufferView values.")
 }
 
 // ─── Entry points ───────────────────────────────────────────────────
@@ -870,10 +915,11 @@ export async function serveConnection(
 	port: MessagePort,
 	info: SocketInfo,
 	run: (socket: Socket, accept: () => void) => Promise<void>,
+	protocol: SocketProtocol = 'tcp',
 ): Promise<void> {
 	const transport = new PortTransport(port, true)
 	// The handler is the server side: it may keep sending after the peer finished.
-	const socket = new Socket(transport, { info, secureTransport: 'off', allowHalfOpen: true, domain: null })
+	const socket = new Socket(transport, { info, protocol, secureTransport: 'off', allowHalfOpen: true, domain: null })
 	let accepted = false
 	try {
 		await run(socket, () => {

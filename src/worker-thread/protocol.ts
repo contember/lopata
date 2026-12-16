@@ -7,6 +7,7 @@
  */
 
 import type { BrowserConfig } from '../bindings/browser'
+import type { SocketProtocol } from '../bindings/sockets'
 import type { WorkflowBatchDeleteResult, WorkflowInstanceStatus } from '../bindings/workflow'
 import type { CompatibilitySelection } from '../compatibility'
 import type { WranglerConfig } from '../config'
@@ -425,6 +426,7 @@ export type WorkerCommand =
 		type: 'connect'
 		id: number
 		port: MessagePort
+		protocol: SocketProtocol
 		remoteAddress?: string
 		localAddress?: string
 		entrypoint?: string
