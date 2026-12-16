@@ -402,7 +402,7 @@ The built-in dashboard is available at `/__dashboard` and provides:
 | **Images**           | Sharp                           | ~80%        |
 | **Hyperdrive**       | TCP via `Bun.connect()`         | Passthrough |
 | **TCP sockets**      | `Bun.connect()`, `Bun.listen()` | ~90%        |
-| **UDP ingress**      | `Bun.udpSocket()`               | Full        |
+| **UDP ingress**      | `Bun.udpSocket()`               | ~90%        |
 | **Workers AI**       | Proxies to Cloudflare API       | Passthrough |
 | **Analytics Engine** | SQLite                          | Full        |
 | **Rate Limiting**    | SQLite (fixed window)           | Full        |
@@ -456,12 +456,14 @@ The datagrams of one client IP and source port form a flow, and each flow is one
 (`ArrayBuffer` or a view) sends one datagram back to that client, also from a timer with no new datagram. The flow ends when
 the handler's promise settles; its next datagram starts a new `connect()` call. A read that waits `idle_timeout_ms` (default
 30 s) after the client's last datagram ends `readable` and settles `closed`. A flow queues at most `max_pending_bytes`
-(default 256 KiB, each datagram counted with 24 bytes of overhead as in workerd) and drops what does not fit. Test it with
+(default 256 KiB, each datagram counted with 24 bytes of overhead as in workerd) and drops what does not fit; as in workerd,
+an empty queue takes one datagram of any size. Without a compatibility date the listener opens as well. Test it with
 `nc -u 127.0.0.1 9000`.
 
 Not supported: listeners in the Vite plugin, TLS on inbound connections and on service-binding `connect()`
-(`secureTransport: 'on'` is refused, `startTls()` fails), `socket.proxyTo()`, and outbound UDP. Local datagrams are not
-fragmented or limited to an MTU: Cloudflare drops fragmented packets, so keep payloads under 1,200 bytes.
+(`secureTransport: 'on'` is refused, `startTls()` fails), `socket.proxyTo()`, and outbound UDP. A datagram the kernel
+refuses (over 65,507 bytes on IPv4) is logged and dropped; its write still resolves, where workerd rejects it. Local
+datagrams are not fragmented or limited to an MTU: Cloudflare drops fragmented packets, so keep payloads under 1,200 bytes.
 
 ### Browser Run
 

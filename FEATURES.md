@@ -84,9 +84,9 @@ Short overview of Cloudflare Workers features added in 2026. Each entry lists wh
 ### UDP ingress
 
 - A wrangler `connect` listener with `"protocol": "udp"` hands each flow (client IP and source port) to the worker's `connect()` handler; `socket.protocol` is `'udp'`.
-- One chunk is one datagram, one write sends one datagram back to the same client. The flow ends when the handler's promise settles; a read idle for `idle_timeout_ms` ends `readable`. `max_pending_bytes` drops datagrams that do not fit.
-- On from compatibility date `2026-12-16` or with `udp_ingress`; `no_udp_ingress` turns it off. Without it the listener is not opened.
-- Local differences: `socket.protocol` is present on every socket, also without the flag. `socket.close()` ends the flow (workerd currently throws an internal error, workerd issue 9048). No fragmentation or MTU limit; no outbound UDP.
+- One chunk is one datagram, one write sends one datagram back to the same client. The flow ends when the handler's promise settles; a read still waiting `idle_timeout_ms` after the client's last datagram ends `readable`. `max_pending_bytes` drops datagrams that do not fit (an empty queue takes one of any size, as in workerd).
+- On from compatibility date `2026-12-16` or with `udp_ingress`; `no_udp_ingress` turns it off. Without it the listener is not opened; without a compatibility date it opens.
+- Local differences: `socket.protocol` is present on every socket, also without the flag. `socket.close()` ends the flow (workerd currently throws an internal error, workerd issue 9048). A datagram the kernel refuses (EMSGSIZE) is logged and dropped while its write resolves (workerd rejects the write). No fragmentation or MTU limit; no outbound UDP.
 
 ### Workflow rollbacks
 

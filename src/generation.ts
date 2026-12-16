@@ -215,7 +215,7 @@ export class Generation {
 	}
 
 	/**
-	 * Serve an inbound TCP connection, relayed over `port`, with the worker's connect() handler. Resolves once the
+	 * Serve an inbound TCP connection or UDP flow, relayed over `port`, with the worker's connect() handler. Resolves once the
 	 * handler settled; a handler error is logged, as the connection has nobody to report it to.
 	 */
 	async callConnect(port: MessagePort, info: SocketInfo, protocol: SocketProtocol): Promise<void> {

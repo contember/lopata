@@ -29,6 +29,8 @@ const DEFAULT_IDLE_TIMEOUT_MS = 30_000
 const DEFAULT_MAX_PENDING_BYTES = 262_144
 /** What workerd counts per queued datagram besides its payload: the `Vec<u8>` that holds it. */
 const DATAGRAM_OVERHEAD = 24
+/** Longest delay a timer takes; a longer idle timeout re-arms until its deadline. */
+const MAX_TIMER_DELAY_MS = 0x7fffffff
 
 /** `host:port`, IPv6 in brackets, as workerd reports socket addresses. */
 export function formatAddress(host: string, port: number): string {
@@ -41,6 +43,13 @@ function queuedSize(datagram: Uint8Array): number {
 
 type Send = (datagram: Uint8Array) => void
 
+interface FlowEvents {
+	/** The flow idled out: the peer's next datagram starts a new flow, though the handler may still write. */
+	unroute(): void
+	/** The handler settled, or the listener stopped. */
+	finished(): void
+}
+
 /** The listener's end of one flow: queues the peer's datagrams until the handler's socket asks for them. */
 class UdpFlow {
 	private readonly queue: Uint8Array[] = []
@@ -50,13 +59,14 @@ class UdpFlow {
 	private lastSeen = performance.now()
 	private idleTimer: Timer | null = null
 	private ended = false
+	private finished = false
 
 	constructor(
 		private readonly port: MessagePort,
 		private readonly send: Send,
 		private readonly idleTimeoutMs: number,
 		private readonly maxPendingBytes: number,
-		private readonly onDone: () => void,
+		private readonly events: FlowEvents,
 	) {
 		port.onmessage = event => this.onMessage(event.data)
 		port.addEventListener('close', () => this.finish())
@@ -86,7 +96,12 @@ class UdpFlow {
 				this.deliver()
 				return
 			case 'data':
-				this.send(message.chunk)
+				try {
+					this.send(message.chunk)
+				} catch (error) {
+					// The write already resolved in the handler; a datagram the kernel refuses (EMSGSIZE) is lost like any other.
+					console.warn('[lopata] UDP send failed:', error instanceof Error ? error.message : error)
+				}
 				// The handler's socket spends a credit per write; UDP sends never wait, so return it at once.
 				this.post({ type: 'ack' })
 				return
@@ -123,24 +138,27 @@ class UdpFlow {
 			this.idleTimer = null
 			if (performance.now() < this.lastSeen + this.idleTimeoutMs) this.armIdleTimer()
 			else this.endFlow()
-		}, Math.max(0, remaining))
+		}, Math.min(MAX_TIMER_DELAY_MS, Math.max(0, remaining)))
 	}
 
 	/** The flow idled out: the handler's readable ends, its writes still reach the peer until it settles. */
 	private endFlow(): void {
 		this.ended = true
 		this.post({ type: 'end' })
-		this.onDone()
+		this.events.unroute()
 	}
 
 	/** The handler settled or the port closed: the flow is over. */
 	private finish(): void {
+		if (this.finished) return
+		this.finished = true
 		if (this.idleTimer) clearTimeout(this.idleTimer)
 		this.idleTimer = null
 		this.ended = true
 		this.queue.length = 0
 		this.port.close()
-		this.onDone()
+		this.events.unroute()
+		this.events.finished()
 	}
 
 	private post(message: PortMessage): void {
@@ -153,7 +171,10 @@ class UdpFlow {
 export async function startUdpListener(options: UdpListenerOptions): Promise<UdpListener> {
 	const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS
 	const maxPendingBytes = options.maxPendingBytes ?? DEFAULT_MAX_PENDING_BYTES
+	/** Routing: the flow each peer's next datagram joins. */
 	const flows = new Map<string, UdpFlow>()
+	/** Every flow whose handler has not settled, including idled-out ones no longer routed. */
+	const live = new Set<UdpFlow>()
 	let localAddress = ''
 	const socket = await Bun.udpSocket({
 		hostname: options.hostname,
@@ -168,13 +189,23 @@ export async function startUdpListener(options: UdpListenerOptions): Promise<Udp
 					return
 				}
 				const channel = new MessageChannel()
-				const next = new UdpFlow(channel.port1, reply => socket.send(reply, port, address), idleTimeoutMs, maxPendingBytes, () => {
-					// A flow that idled out may still be serving its handler while a newer one took the peer.
-					if (flows.get(peer) === next) flows.delete(peer)
+				const next = new UdpFlow(channel.port1, reply => socket.send(reply, port, address), idleTimeoutMs, maxPendingBytes, {
+					unroute: () => {
+						// A flow that idled out may still be serving its handler while a newer one took the peer.
+						if (flows.get(peer) === next) flows.delete(peer)
+					},
+					finished: () => live.delete(next),
 				})
 				flows.set(peer, next)
+				live.add(next)
 				next.receive(datagram)
 				options.dispatch(channel.port2, { remoteAddress: peer, localAddress })
+			},
+			// A send the kernel refuses later (EMSGSIZE, ICMP port unreachable) comes back here; UDP drops it silently.
+			// Bun 1.4 passes the error first, unlike its declared `(socket, error)`.
+			error(...args: unknown[]) {
+				const error = args.find(arg => arg instanceof Error)
+				console.warn('[lopata] UDP socket error:', error instanceof Error ? error.message : 'unknown')
 			},
 		},
 	})
@@ -183,7 +214,7 @@ export async function startUdpListener(options: UdpListenerOptions): Promise<Udp
 		localAddress,
 		port: socket.port,
 		stop() {
-			for (const flow of [...flows.values()]) flow.close()
+			for (const flow of [...live]) flow.close()
 			socket.close()
 		},
 	}

@@ -20,22 +20,39 @@ afterEach(() => {
 	for (const fn of cleanup.splice(0)) fn()
 })
 
+interface Listening extends UdpListener {
+	/** One per flow, in dispatch order: settles once the flow's handler settled and its socket was closed. */
+	readonly settled: Promise<void>[]
+}
+
 /** A listener whose flows run `handler` in this thread, as a worker's connect() handler would. */
-async function listen(handler: Handler, options: Partial<UdpListenerOptions> = {}): Promise<UdpListener> {
+async function listen(handler: Handler, options: Partial<UdpListenerOptions> = {}): Promise<Listening> {
+	const settled: Promise<void>[] = []
 	const listener = await startUdpListener({
 		hostname: '127.0.0.1',
 		port: 0,
 		...options,
 		dispatch: (port, info) => {
-			void serveConnection(port, info, async (socket, accept) => {
-				accept()
-				await handler(socket)
-			}, 'udp').catch(() => {})
+			settled.push(
+				serveConnection(port, info, async (socket, accept) => {
+					accept()
+					await handler(socket)
+				}, 'udp').catch(() => {}),
+			)
 		},
 	})
 	cleanup.push(() => listener.stop())
-	return listener
+	return Object.assign(listener, { settled })
 }
+
+/** The settled promise of the `index`-th flow, once the listener dispatched it. */
+async function flowSettled(listener: Listening, index: number): Promise<void> {
+	while (listener.settled.length <= index) await Bun.sleep(5)
+	await listener.settled[index]
+}
+
+/** Lets the listener see the port message a settled handler posted before the peer's next datagram arrives. */
+const settleListener = () => Bun.sleep(20)
 
 interface Client {
 	readonly port: number
@@ -169,24 +186,21 @@ describe('UDP ingress', () => {
 
 	test('the flow closes when the handler settles: late writes fail and the next datagram starts a new flow', async () => {
 		let flows = 0
-		let lateWrite: Promise<unknown> | null = null
+		const kept: WritableStreamDefaultWriter<Uint8Array>[] = []
 		const listener = await listen(async socket => {
 			const flow = ++flows
 			const writer = socket.writable.getWriter()
+			kept.push(writer)
 			const reader = socket.readable.getReader()
 			const { value } = await reader.read()
 			await writer.write(encoder.encode(`${flow}:${decoder.decode(value)}`))
-			if (flow === 1) {
-				lateWrite = Bun.sleep(20).then(() => writer.write(encoder.encode('late')))
-				lateWrite.catch(() => {})
-			}
 		})
 		const peer = await client(listener)
 		peer.send('x')
 		expect(await peer.next()).toBe('1:x')
-		await Bun.sleep(50)
-		expect(lateWrite).not.toBeNull()
-		await expect(lateWrite).rejects.toThrow(TypeError)
+		await listener.settled[0]
+		await expect(kept[0]?.write(encoder.encode('late'))).rejects.toThrow(TypeError)
+		await settleListener()
 		peer.send('y')
 		expect(await peer.next()).toBe('2:y')
 		expect(await peer.collect(50)).toEqual([])
@@ -212,6 +226,78 @@ describe('UDP ingress', () => {
 		expect(closed).toBe(true)
 		peer.send('y')
 		expect(await peer.next()).toBe('y')
+	})
+
+	test('after an idle EOF, the handler settling still ends its writes', async () => {
+		let writer: WritableStreamDefaultWriter<Uint8Array> | undefined
+		const listener = await listen(async socket => {
+			writer = socket.writable.getWriter()
+			for await (const _ of socket.readable);
+		}, { idleTimeoutMs: 50 })
+		const peer = await client(listener)
+		peer.send('x')
+		await flowSettled(listener, 0)
+		await expect(writer?.write(encoder.encode('late'))).rejects.toThrow(TypeError)
+		expect(await peer.collect(50)).toEqual([])
+	})
+
+	test('concurrent reads take one datagram each and do not end the flow early', async () => {
+		let flows = 0
+		const listener = await listen(async socket => {
+			const flow = ++flows
+			const writer = socket.writable.getWriter()
+			const reader = socket.readable.getReader()
+			await reader.read()
+			// Both reads wait on an empty queue.
+			const both = Promise.all([reader.read(), reader.read()])
+			await writer.write(encoder.encode(`${flow}:ready`))
+			const [a, b] = await both
+			await writer.write(encoder.encode(`${flow}:${decoder.decode(a.value)}${decoder.decode(b.value)}`))
+			// No read waits now, so the idle timeout must not end the flow.
+			await Bun.sleep(200)
+			const c = await reader.read()
+			await writer.write(encoder.encode(`${flow}:${c.done ? 'ended' : decoder.decode(c.value)}`))
+		}, { idleTimeoutMs: 50 })
+		const peer = await client(listener)
+		peer.send('start')
+		expect(await peer.next()).toBe('1:ready')
+		peer.send('a')
+		peer.send('b')
+		expect(await peer.next()).toBe('1:ab')
+		peer.send('c')
+		expect(await peer.next()).toBe('1:c')
+		expect(flows).toBe(1)
+	})
+
+	test('stop() ends flows that idled out while their handler still runs', async () => {
+		let writer: WritableStreamDefaultWriter<Uint8Array> | undefined
+		const { promise: idled, resolve } = Promise.withResolvers<void>()
+		const listener = await listen(async socket => {
+			writer = socket.writable.getWriter()
+			for await (const _ of socket.readable);
+			resolve()
+			await new Promise(() => {})
+		}, { idleTimeoutMs: 50 })
+		const peer = await client(listener)
+		peer.send('x')
+		await idled
+		listener.stop()
+		await settleListener()
+		await expect(writer?.write(encoder.encode('late'))).rejects.toThrow()
+		expect(await peer.collect(50)).toEqual([])
+	})
+
+	test('a datagram the kernel refuses is dropped without stalling later writes', async () => {
+		const listener = await listen(async socket => {
+			const writer = socket.writable.getWriter()
+			await socket.readable.getReader().read()
+			// Over the IPv4 UDP payload limit (65,507 bytes): EMSGSIZE, more times than the port's credit window.
+			for (let i = 0; i < 10; i++) await writer.write(new Uint8Array(65_508))
+			await writer.write(encoder.encode('ok'))
+		})
+		const peer = await client(listener)
+		peer.send('go')
+		expect(await peer.next()).toBe('ok')
 	})
 
 	test('a flow drops datagrams that would exceed maxPendingBytes', async () => {

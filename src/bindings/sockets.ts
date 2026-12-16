@@ -580,6 +580,8 @@ export class Socket {
 	#writeError: Error | null = null
 	/** The chunk the sink is writing right now; `startTls()` and `close()` wait for it. */
 	#inflight: Promise<void> | null = null
+	/** UDP: settles the pending pull once its datagram, EOF or error arrived, so one receive is outstanding at a time. */
+	#pullDone: (() => void) | null = null
 
 	constructor(transport: Transport, init: SocketInit) {
 		this.#transport = transport
@@ -599,7 +601,9 @@ export class Socket {
 					controllers.read = controller
 				},
 				pull: () => {
-					if (!this.#readDone) this.#transport.resume()
+					if (this.#readDone) return
+					this.#transport.resume()
+					if (this.#protocol === 'udp') return new Promise<void>(resolve => this.#pullDone = resolve)
 				},
 				cancel: () => {
 					this.#readDone = true
@@ -719,7 +723,8 @@ export class Socket {
 
 	/** The connect() handler settled: the connection is over, and late reads or writes fail as in workerd. */
 	[NEUTER](): void {
-		if (this.#closedSettled) return
+		// A UDP socket's `closed` settles at idle EOF while its handler may still write; it ends here all the same.
+		if (this.#closedSettled && this.#protocol !== 'udp') return
 		this.#shutStreams(new TypeError(HANDLER_RETURNED))
 		this.#transport.close()
 		this.#settleClosed()
@@ -747,7 +752,14 @@ export class Socket {
 	#onData(chunk: Uint8Array): void {
 		if (this.#readDone) return
 		this.#readController.enqueue(chunk)
+		this.#settlePull()
 		if ((this.#readController.desiredSize ?? 0) <= 0) this.#transport.pause()
+	}
+
+	#settlePull(): void {
+		const done = this.#pullDone
+		this.#pullDone = null
+		done?.()
 	}
 
 	#onEnd(): void {
@@ -790,6 +802,7 @@ export class Socket {
 		try {
 			this.#readController.close()
 		} catch {}
+		this.#settlePull()
 	}
 
 	/** End both streams: pending reads finish (or fail with `readError`), writes fail with `writeError`. */
@@ -800,6 +813,7 @@ export class Socket {
 				if (readError) this.#readController.error(readError)
 				else this.#readController.close()
 			} catch {}
+			this.#settlePull()
 		}
 		const error = writeError ?? readError ?? new TypeError(SOCKET_CLOSED)
 		this.#writeError = error

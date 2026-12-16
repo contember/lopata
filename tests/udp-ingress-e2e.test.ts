@@ -134,11 +134,11 @@ describe('UDP ingress in a worker run by lopata dev', () => {
 			expect(await a.ask('ticks')).toBe('tick 1')
 			expect(await a.next()).toBe('tick 2')
 			expect(await a.ask('quit')).toBe(`${flow}:bye`)
-			// The handler returned: the peer's next datagram starts a new flow. One sent before the return reached the
-			// listener would still join the finished flow and be lost, as on Cloudflare; give the return that long.
-			await Bun.sleep(50)
-			const next = (await a.ask('y')).split(':')[0]
-			expect(Number(next)).toBeGreaterThan(Number(flow))
+			// The handler returned: the peer's next datagram starts a new flow. One that reaches the listener before the
+			// return does joins the finished flow and is lost, as on Cloudflare, so the peer resends.
+			let reply: string | null = null
+			for (let attempt = 0; attempt < 5 && reply === null; attempt++) reply = await a.ask('y', 500).catch(() => null)
+			expect(Number(reply?.split(':')[0])).toBeGreaterThan(Number(flow))
 		} finally {
 			a.close()
 		}
