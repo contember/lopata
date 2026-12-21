@@ -128,8 +128,10 @@ describe('Browser Run quickAction()', () => {
 	test.skipIf(!hasChrome)('actionTimeout bounds the steps after page load and stops them; the browser closes on every outcome', async () => {
 		let closes = 0
 		let prints = 0
+		let launchedAt = 0
 		const openBrowser = async () => {
 			const launched = await puppeteer.launch()
+			launchedAt = performance.now()
 			// Count page.pdf() calls, so a step that outlives the action shows up
 			const createBrowserContext = launched.createBrowserContext.bind(launched)
 			launched.createBrowserContext = async options => {
@@ -154,9 +156,9 @@ describe('Browser Run quickAction()', () => {
 				},
 			}
 		}
-		const started = performance.now()
 		const timedOut = await runQuickAction({}, openBrowser, 'pdf', { html: '<p>x</p>', waitForTimeout: 1_500, actionTimeout: 200 })
-		expect(performance.now() - started).toBeLessThan(1_500)
+		// Timed from the launch, so a slow Chrome start does not count against the 1.5 s wait
+		expect(performance.now() - launchedAt).toBeLessThan(1_500)
 		expect(timedOut.status).toBe(422)
 		expect((await errorBody(timedOut)).errors).toEqual([expect.objectContaining({ code: 6002, detail: 'Request timed out' })])
 		// Past the end of the wait the action must not have gone on to print

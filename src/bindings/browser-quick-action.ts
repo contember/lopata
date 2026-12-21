@@ -271,7 +271,7 @@ function readGotoOptions(reader: OptionReader, value: unknown): GoToOptions | un
 		? reader.array(goto.waitUntil, 'gotoOptions.waitUntil', (event, path) => reader.oneOf(event, path, LIFECYCLE_EVENTS))
 		: reader.oneOf(goto.waitUntil, 'gotoOptions.waitUntil', LIFECYCLE_EVENTS)
 	return {
-		// Puppeteer reads a timeout below 1 as none, and navigation is not bounded by `actionTimeout`.
+		// Puppeteer reads a timeout of 0 or below as none, and navigation is not bounded by `actionTimeout`.
 		timeout: reader.number(goto.timeout, 'gotoOptions.timeout', {
 			min: 1,
 			max: MAX_GOTO_TIMEOUT_MS,
