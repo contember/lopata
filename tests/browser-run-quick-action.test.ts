@@ -52,6 +52,13 @@ describe('Browser Run quickAction()', () => {
 		)
 		expect(body.errors).toHaveLength(8)
 
+		// Puppeteer would read 0 as no timeout at all, so a page that never loads would hang the action
+		for (const timeout of [0, -1]) {
+			const unbounded = await browser.quickAction('pdf', { html: '<p></p>', gotoOptions: { timeout } })
+			expect(unbounded.status).toBe(400)
+			expect((await errorBody(unbounded)).errors).toEqual([{ path: 'gotoOptions.timeout', message: 'Too small: expected number to be >=1' }])
+		}
+
 		const missing = await browser.quickAction('pdf', {})
 		expect(missing.status).toBe(400)
 		expect((await errorBody(missing)).errors).toEqual([{ path: 'url', message: "Either 'url' or 'html' is required." }])
@@ -120,8 +127,25 @@ describe('Browser Run quickAction()', () => {
 
 	test.skipIf(!hasChrome)('actionTimeout bounds the steps after page load and stops them; the browser closes on every outcome', async () => {
 		let closes = 0
+		let prints = 0
 		const openBrowser = async () => {
 			const launched = await puppeteer.launch()
+			// Count page.pdf() calls, so a step that outlives the action shows up
+			const createBrowserContext = launched.createBrowserContext.bind(launched)
+			launched.createBrowserContext = async options => {
+				const context = await createBrowserContext(options)
+				const newPage = context.newPage.bind(context)
+				context.newPage = async () => {
+					const page = await newPage()
+					const pdf = page.pdf.bind(page)
+					page.pdf = async pdfOptions => {
+						prints++
+						return pdf(pdfOptions)
+					}
+					return page
+				}
+				return context
+			}
 			return {
 				browser: launched,
 				close: () => {
@@ -131,13 +155,17 @@ describe('Browser Run quickAction()', () => {
 			}
 		}
 		const started = performance.now()
-		const timedOut = await runQuickAction({}, openBrowser, 'pdf', { html: '<p>x</p>', waitForTimeout: 5_000, actionTimeout: 200 })
-		expect(performance.now() - started).toBeLessThan(4_000)
+		const timedOut = await runQuickAction({}, openBrowser, 'pdf', { html: '<p>x</p>', waitForTimeout: 1_500, actionTimeout: 200 })
+		expect(performance.now() - started).toBeLessThan(1_500)
 		expect(timedOut.status).toBe(422)
 		expect((await errorBody(timedOut)).errors).toEqual([expect.objectContaining({ code: 6002, detail: 'Request timed out' })])
+		// Past the end of the wait the action must not have gone on to print
+		await new Promise(resolve => setTimeout(resolve, 2_000))
+		expect(prints).toBe(0)
 
 		const printed = await runQuickAction({}, openBrowser, 'pdf', { html: '<p>x</p>', actionTimeout: 10_000 })
 		expect(printed.status).toBe(200)
+		expect(prints).toBe(1)
 		expect(closes).toBe(2)
 
 		// A failure that is not the page's answers 500 with code 2000
