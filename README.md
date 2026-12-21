@@ -534,24 +534,24 @@ const response = await env.BROWSER.quickAction('pdf', {
 	addStyleTag: [{ content: '@page { size: A4 }' }],
 	pdfOptions: { preferCSSPageSize: true, printBackground: true },
 })
-return new Response(response.body, {
-	headers: { 'content-type': 'application/pdf' },
-})
+// 200 with the PDF, or a JSON error with its status: pass it on as is
+return response
 ```
 
 - Each call launches its own Chrome (with `wsEndpoint` / `httpEndpoint`: a fresh browser context in the external one) and
   closes it once the PDF is printed, about 1 s per PDF.
-- `200` carries the PDF as `application/pdf`, streamed to the calling worker or Durable Object thread. Errors answer as JSON
+- `200` carries the PDF as `application/pdf`; a worker or Durable Object thread receives it in one message once printed. Errors answer as JSON
   `{ success: false, errors: [...] }`: `400` for invalid options (unknown keys, both or neither of `url` / `html`, values
   out of range), `422` with Cloudflare's codes when the page fails (`5008` connection refused, `6002` timeout, …), `500`
   otherwise. `X-Browser-Ms-Used` is set below `500`.
 - Supported options: `url` or `html`, `addStyleTag`, `addScriptTag`, `gotoOptions` (default `domcontentloaded`, 30 s; for
   `html` they apply to `setContent` when given), `pdfOptions` (default format `letter`), `viewport`, `userAgent`,
   `emulateMediaType`, `setExtraHTTPHeaders`, `setJavaScriptEnabled`, `authenticate`, `waitForSelector`, `waitForTimeout`,
-  `bestAttempt` and `actionTimeout`. `cacheTTL` is validated and ignored (nothing is cached).
+  `bestAttempt` and `actionTimeout` (it bounds the steps after page load; without it they get 60 s). `url` takes `http:`,
+  `https:` and `data:` only. `cacheTTL` is validated and ignored (nothing is cached).
 - Throw "not supported locally": the `screenshot`, `content`, `scrape`, `links`, `snapshot`, `json`, `markdown` and
   `accessibilityTree` actions, the `cookies`, `rejectRequestPattern`, `allowRequestPattern`, `rejectResourceTypes` and
-  `allowResourceTypes` options, and `browser: 'kitesurf'`. A Chrome that cannot start throws as well.
+  `allowResourceTypes` options (an empty list is fine), and `browser: 'kitesurf'`. A Chrome that cannot start throws as well.
 
 See [FEATURES.md](FEATURES.md) for the full feature list and [recently added Cloudflare features](FEATURES.md#recently-added-cloudflare-features) for their local behavior and limitations.
 

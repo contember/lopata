@@ -7,6 +7,7 @@
  * `{ success: false, errors: [...] }`. `X-Browser-Ms-Used` is set on every answer below 500.
  */
 
+import { setTimeout as sleep } from 'node:timers/promises'
 import type { Browser, BrowserContext, GoToOptions, Page, PDFOptions, PuppeteerLifeCycleEvent, Viewport } from 'puppeteer-core'
 import type { BrowserConfig } from './browser'
 
@@ -21,7 +22,7 @@ const DEFAULT_VIEWPORT: Viewport = { width: 1920, height: 1080 }
 const DEFAULT_GOTO_TIMEOUT_MS = 30_000
 const MAX_GOTO_TIMEOUT_MS = 60_000
 const MAX_STEP_TIMEOUT_MS = 120_000
-/** Without `actionTimeout`, Browser Run gives an action 60 s. */
+/** Without `actionTimeout`, the steps after page load get 60 s, Browser Run's budget for a whole action. */
 const DEFAULT_ACTION_TIMEOUT_MS = 60_000
 
 /** Options lopata cannot honour locally; they fail loudly instead of being ignored. */
@@ -116,12 +117,16 @@ class OptionReader {
 		return this.issue(path, `Invalid input: expected ${type}, received ${describeType(value)}`)
 	}
 
-	/** An object with only the given keys; returns undefined for an absent or invalid value. */
-	object(value: unknown, path: string, keys: readonly string[]): Record<string, unknown> | undefined {
+	/**
+	 * An object; with `strictKeys`, other keys are an issue (Cloudflare is strict only for the top level, `pdfOptions` and
+	 * `addScriptTag`, and ignores unknown keys elsewhere). Returns undefined for an absent or invalid value.
+	 */
+	object(value: unknown, path: string, strictKeys?: readonly string[]): Record<string, unknown> | undefined {
 		if (value === undefined) return undefined
 		if (!isRecord(value)) return this.expected(path, 'object', value)
-		for (const key of Object.keys(value)) {
-			if (!keys.includes(key)) this.issue(path, `Unrecognized key: "${key}"`)
+		const unknownKeys = strictKeys === undefined ? [] : Object.keys(value).filter(key => !strictKeys.includes(key))
+		if (unknownKeys.length > 0) {
+			this.issue(path, `Unrecognized key${unknownKeys.length > 1 ? 's' : ''}: ${unknownKeys.map(key => `"${key}"`).join(', ')}`)
 		}
 		return value
 	}
@@ -142,10 +147,16 @@ class OptionReader {
 		return this.expected(path, 'boolean', value)
 	}
 
-	number(value: unknown, path: string, range: { min?: number; max?: number; maxMessage?: string } = {}): number | undefined {
+	number(
+		value: unknown,
+		path: string,
+		range: { min?: number; max?: number; minMessage?: string; maxMessage?: string } = {},
+	): number | undefined {
 		if (value === undefined) return undefined
 		if (typeof value !== 'number' || !Number.isFinite(value)) return this.expected(path, 'number', value)
-		if (range.min !== undefined && value < range.min) return this.issue(path, `Too small: expected number to be >=${range.min}`)
+		if (range.min !== undefined && value < range.min) {
+			return this.issue(path, range.minMessage ?? `Too small: expected number to be >=${range.min}`)
+		}
 		if (range.max !== undefined && value > range.max) {
 			return this.issue(path, range.maxMessage ?? `Too big: expected number to be <=${range.max}`)
 		}
@@ -194,22 +205,22 @@ class OptionReader {
 		return record
 	}
 
-	url(value: unknown, path: string): string | undefined {
+	/** The URL as the browser will see it: parsing drops leading spaces, control characters and tabs a raw check would miss. */
+	url(value: unknown, path: string): URL | undefined {
 		const text = this.string(value, path)
 		if (text === undefined) return undefined
-		if (!URL.canParse(text)) return this.issue(path, 'Invalid URL')
-		return text
+		return URL.parse(text) ?? this.issue(path, 'Invalid URL')
 	}
 }
 
 function readStyleTag(reader: OptionReader, value: unknown, path: string): StyleTag | undefined {
-	const tag = reader.object(value, path, ['content', 'url'])
+	const tag = reader.object(value, path)
 	if (tag === undefined) {
 		if (value === undefined) reader.issue(path, 'Invalid input: expected object, received undefined')
 		return undefined
 	}
 	const content = reader.string(tag.content, joinPath(path, 'content'))
-	const url = reader.url(tag.url, joinPath(path, 'url'))
+	const url = reader.url(tag.url, joinPath(path, 'url'))?.href
 	if (tag.content === undefined && tag.url === undefined) reader.issue(path, "Each style tag must have either 'content' or 'url' defined.")
 	return { content, url }
 }
@@ -222,7 +233,7 @@ function readScriptTag(reader: OptionReader, value: unknown, path: string): Scri
 	}
 	return {
 		content: reader.string(tag.content, joinPath(path, 'content')),
-		url: reader.url(tag.url, joinPath(path, 'url')),
+		url: reader.url(tag.url, joinPath(path, 'url'))?.href,
 		type: reader.string(tag.type, joinPath(path, 'type')),
 		id: reader.string(tag.id, joinPath(path, 'id')),
 	}
@@ -243,15 +254,18 @@ function readSource(reader: OptionReader, options: Record<string, unknown>): Pag
 	}
 	const url = reader.url(options.url, 'url')
 	if (url === undefined) return undefined
-	if (/^(chrome|javascript|file):/i.test(url)) {
-		reader.issue('url', 'chrome://, javascript:, and file:// URLs are not allowed')
-		return undefined
+	if (['chrome:', 'javascript:', 'file:'].includes(url.protocol)) {
+		return reader.issue('url', 'chrome://, javascript:, and file:// URLs are not allowed')
 	}
-	return { url }
+	// The Chrome runs on the developer's machine, so anything that could reach its files (view-source:file:, …) stays out.
+	if (!['http:', 'https:', 'data:'].includes(url.protocol)) {
+		return reader.issue('url', `${url.protocol} URLs are not supported locally by lopata; use http:, https: or data:`)
+	}
+	return { url: url.href }
 }
 
 function readGotoOptions(reader: OptionReader, value: unknown): GoToOptions | undefined {
-	const goto = reader.object(value, 'gotoOptions', ['timeout', 'waitUntil', 'referer', 'referrerPolicy'])
+	const goto = reader.object(value, 'gotoOptions')
 	if (goto === undefined) return undefined
 	const waitUntil = Array.isArray(goto.waitUntil)
 		? reader.array(goto.waitUntil, 'gotoOptions.waitUntil', (event, path) => reader.oneOf(event, path, LIFECYCLE_EVENTS))
@@ -268,7 +282,7 @@ function readGotoOptions(reader: OptionReader, value: unknown): GoToOptions | un
 }
 
 function readViewport(reader: OptionReader, value: unknown): Viewport {
-	const viewport = reader.object(value, 'viewport', ['width', 'height', 'deviceScaleFactor', 'isMobile', 'isLandscape', 'hasTouch'])
+	const viewport = reader.object(value, 'viewport')
 	if (viewport === undefined) return DEFAULT_VIEWPORT
 	const width = reader.number(viewport.width, 'viewport.width')
 	const height = reader.number(viewport.height, 'viewport.height')
@@ -285,7 +299,7 @@ function readViewport(reader: OptionReader, value: unknown): Viewport {
 }
 
 function readWaitForSelector(reader: OptionReader, value: unknown): PageOptions['waitForSelector'] {
-	const wait = reader.object(value, 'waitForSelector', ['selector', 'hidden', 'visible', 'timeout'])
+	const wait = reader.object(value, 'waitForSelector')
 	if (wait === undefined) return undefined
 	const selector = reader.string(wait.selector, 'waitForSelector.selector')
 	if (wait.selector === undefined) reader.issue('waitForSelector.selector', 'Invalid input: expected string, received undefined')
@@ -298,7 +312,7 @@ function readWaitForSelector(reader: OptionReader, value: unknown): PageOptions[
 }
 
 function readAuthenticate(reader: OptionReader, value: unknown): PageOptions['authenticate'] {
-	const auth = reader.object(value, 'authenticate', ['username', 'password'])
+	const auth = reader.object(value, 'authenticate')
 	if (auth === undefined) return undefined
 	const username = reader.nonEmptyString(auth.username, 'authenticate.username')
 	const password = reader.nonEmptyString(auth.password, 'authenticate.password')
@@ -327,7 +341,7 @@ function readPdfOptions(reader: OptionReader, value: unknown): PDFOptions {
 		'timeout',
 	])
 	if (pdf === undefined) return { format: 'letter' }
-	const margin = reader.object(pdf.margin, 'pdfOptions.margin', ['top', 'right', 'bottom', 'left'])
+	const margin = reader.object(pdf.margin, 'pdfOptions.margin')
 	return {
 		scale: reader.number(pdf.scale, 'pdfOptions.scale', { min: 0.1, max: 2 }),
 		displayHeaderFooter: reader.boolean(pdf.displayHeaderFooter, 'pdfOptions.displayHeaderFooter'),
@@ -360,7 +374,9 @@ export function parsePdfActionOptions(value: unknown): { options: PdfActionOptio
 		throw new TypeError(`Cannot read properties of ${describeType(value)} (reading 'url')`)
 	}
 	for (const option of UNSUPPORTED_OPTIONS) {
-		if (value[option] !== undefined) throw notSupportedLocally(`quickAction() option "${option}"`)
+		const set = value[option]
+		// An empty list asks for nothing, so it needs no support
+		if (set !== undefined && !(Array.isArray(set) && set.length === 0)) throw notSupportedLocally(`quickAction() option "${option}"`)
 	}
 	if (value.browser === 'kitesurf') throw notSupportedLocally('quickAction() option "browser: kitesurf"')
 
@@ -368,9 +384,9 @@ export function parsePdfActionOptions(value: unknown): { options: PdfActionOptio
 	reader.object(value, '', [...PAGE_OPTION_KEYS, 'pdfOptions'])
 	if (value.browser !== undefined) reader.oneOf(value.browser, 'browser', ['kitesurf'])
 	// Lopata has no quick-action cache; the TTL is validated and then has nothing to apply to.
-	reader.number(value.cacheTTL, 'cacheTTL', { min: 0, max: 86_400 })
-	const options: PdfActionOptions = {
-		source: readSource(reader, value) ?? { html: '' },
+	reader.number(value.cacheTTL, 'cacheTTL', { min: 0, max: 86_400, minMessage: 'Cache ttl minimum is 0s', maxMessage: 'Cache ttl maximum is 24h' })
+	const source = readSource(reader, value)
+	const options = {
 		addStyleTag: reader.array(value.addStyleTag, 'addStyleTag', (tag, path) => readStyleTag(reader, tag, path)) ?? [],
 		addScriptTag: reader.array(value.addScriptTag, 'addScriptTag', (tag, path) => readScriptTag(reader, tag, path)) ?? [],
 		authenticate: readAuthenticate(reader, value.authenticate),
@@ -386,7 +402,9 @@ export function parsePdfActionOptions(value: unknown): { options: PdfActionOptio
 		actionTimeout: reader.stepTimeout(value.actionTimeout, 'actionTimeout'),
 		pdfOptions: readPdfOptions(reader, value.pdfOptions),
 	}
-	return reader.issues.length > 0 ? { issues: reader.issues } : { options }
+	// An absent source always comes with an issue; the check only narrows the type.
+	if (reader.issues.length > 0 || source === undefined) return { issues: reader.issues }
+	return { options: { ...options, source } }
 }
 
 const CONTEXT_DESTROYED =
@@ -489,6 +507,7 @@ function causeChainMessage(error: Error): string {
 	return messages.join(': ')
 }
 
+/** Open the page and load `url` or `html`; navigation is bounded by `gotoOptions.timeout`, not by `actionTimeout`. */
 async function openPage(context: BrowserContext, options: PageOptions): Promise<Page> {
 	const page = await context.newPage()
 	page.on('dialog', dialog => void dialog.dismiss().catch(() => {}))
@@ -507,26 +526,26 @@ async function openPage(context: BrowserContext, options: PageOptions): Promise<
 		const { timeout, waitUntil } = options.gotoOptions ?? {}
 		await page.setContent(options.source.html, { timeout, waitUntil }).catch(swallowIf(options.bestAttempt))
 	}
+	return page
+}
 
+/** The steps after page load, which `actionTimeout` bounds; `signal` stops them once the action has ended. */
+async function printPdf(page: Page, options: PdfActionOptions, signal: AbortSignal): Promise<Response> {
 	// Browser Run ignores a style tag that fails to load (miniflare does the same); a failed script tag fails the action.
 	for (const tag of options.addStyleTag) await page.addStyleTag(tag).catch(() => {})
 	for (const tag of options.addScriptTag) await page.addScriptTag(tag)
 	if (options.waitForSelector) {
 		const { selector, ...waitOptions } = options.waitForSelector
 		await page
-			.waitForSelector(selector, waitOptions)
+			.waitForSelector(selector, { ...waitOptions, signal })
 			.catch((error: unknown) => {
 				// Puppeteer puts the reason (`Waiting failed: 300ms exceeded`) in `cause`; the error code is read from the message.
 				throw error instanceof Error ? new Error(causeChainMessage(error), { cause: error }) : error
 			})
 			.catch(swallowIf(options.bestAttempt))
 	}
-	if (options.waitForTimeout) await new Promise(resolve => setTimeout(resolve, options.waitForTimeout))
-	return page
-}
-
-async function renderPdf(context: BrowserContext, options: PdfActionOptions): Promise<Response> {
-	const page = await openPage(context, options)
+	if (options.waitForTimeout) await sleep(options.waitForTimeout, undefined, { signal })
+	signal.throwIfAborted()
 	const pdf = await page.pdf(options.pdfOptions)
 	return new Response(pdf, { headers: { 'content-type': 'application/pdf' } })
 }
@@ -559,16 +578,50 @@ export async function runQuickAction(
 
 	const { browser, close } = await openBrowser(config)
 	const start = performance.now()
+	const actionEnded = new AbortController()
 	let context: BrowserContext | undefined
 	try {
 		context = await browser.createBrowserContext()
-		const timeoutMs = options.actionTimeout ? options.actionTimeout + 500 : DEFAULT_ACTION_TIMEOUT_MS
-		const response = await withTimeout(renderPdf(context, options), timeoutMs, new Error('Request timed out'))
+		const page = await openPage(context, options)
+		const response = await withTimeout(
+			printPdf(page, options, actionEnded.signal),
+			options.actionTimeout ?? DEFAULT_ACTION_TIMEOUT_MS,
+			new Error('Request timed out'),
+		)
 		return withBrowserMs(response, Math.round(performance.now() - start))
 	} catch (error) {
 		return withBrowserMs(errorResponse(error), 0)
 	} finally {
+		actionEnded.abort()
 		await context?.close().catch(() => {})
 		await close().catch(() => {})
 	}
+}
+
+/** A quick action's Response as a worker or Durable Object thread receives it over the binding RPC channel. */
+export interface SerializedQuickActionResponse {
+	status: number
+	headers: [string, string][]
+	body: Uint8Array
+}
+
+export async function serializeQuickActionResponse(response: Response): Promise<SerializedQuickActionResponse> {
+	return { status: response.status, headers: [...response.headers], body: await response.bytes() }
+}
+
+function parseHeader(value: unknown): [string, string] {
+	const parts: unknown[] = Array.isArray(value) ? value : []
+	const [name, headerValue] = parts
+	if (parts.length !== 2 || typeof name !== 'string' || typeof headerValue !== 'string') {
+		throw new Error(`Unexpected Browser Run quick action header: ${JSON.stringify(value)}`)
+	}
+	return [name, headerValue]
+}
+
+export function parseSerializedQuickActionResponse(value: unknown): Response {
+	if (!isRecord(value) || typeof value.status !== 'number' || !(value.body instanceof Uint8Array) || !Array.isArray(value.headers)) {
+		throw new Error('Unexpected Browser Run quick action result')
+	}
+	const headers: unknown[] = value.headers
+	return new Response(value.body, { status: value.status, headers: headers.map(parseHeader) })
 }

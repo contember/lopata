@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { existsSync } from 'node:fs'
 import puppeteer from 'puppeteer'
 import { BrowserRunSessions, createBrowserRunBinding } from '../src/bindings/browser'
+import { runQuickAction } from '../src/bindings/browser-quick-action'
 
 const hasChrome = existsSync(puppeteer.executablePath())
 
@@ -55,8 +56,16 @@ describe('Browser Run quickAction()', () => {
 		expect(missing.status).toBe(400)
 		expect((await errorBody(missing)).errors).toEqual([{ path: 'url', message: "Either 'url' or 'html' is required." }])
 
-		const fileUrl = await browser.quickAction('pdf', { url: 'file:///etc/passwd' })
-		expect((await errorBody(fileUrl)).errors).toEqual([{ path: 'url', message: 'chrome://, javascript:, and file:// URLs are not allowed' }])
+		// The browser strips leading spaces, control characters and tabs, so the check must see the parsed URL
+		for (const url of ['file:///etc/hostname', ' file:///etc/hostname', '\u0000file:///etc/hostname', 'fi\tle:///etc/hostname']) {
+			const fileUrl = await browser.quickAction('pdf', { url })
+			expect((await errorBody(fileUrl)).errors).toEqual([{ path: 'url', message: 'chrome://, javascript:, and file:// URLs are not allowed' }])
+		}
+		const viewSource = await browser.quickAction('pdf', { url: 'view-source:file:///etc/hostname' })
+		expect((await errorBody(viewSource)).errors).toEqual([{
+			path: 'url',
+			message: 'view-source: URLs are not supported locally by lopata; use http:, https: or data:',
+		}])
 	})
 
 	test('what lopata cannot do throws instead of answering', async () => {
@@ -64,7 +73,7 @@ describe('Browser Run quickAction()', () => {
 		await expect(browser.quickAction('screenshot', { html: '<p></p>' })).rejects.toThrow(
 			"Browser Run quickAction('screenshot') is not supported locally by lopata",
 		)
-		await expect(browser.quickAction('pdf', { html: '<p></p>', cookies: [] })).rejects.toThrow(
+		await expect(browser.quickAction('pdf', { html: '<p></p>', cookies: [{ name: 'a', value: 'b', domain: 'x' }] })).rejects.toThrow(
 			'Browser Run quickAction() option "cookies" is not supported locally by lopata',
 		)
 		await expect(browser.quickAction('pdf', { html: '<p></p>', browser: 'kitesurf' })).rejects.toThrow('"browser: kitesurf" is not supported locally')
@@ -81,25 +90,89 @@ describe('Browser Run quickAction()', () => {
 		expect(response.status).toBe(200)
 		expect(response.headers.get('content-type')).toBe('application/pdf')
 		expect(Number(response.headers.get('X-Browser-Ms-Used'))).toBeGreaterThan(0)
-		expect(response.body).toBeInstanceOf(ReadableStream)
 		expect(await pageSizes(response)).toEqual([[300, 150]])
 
 		const a5 = await browser.quickAction('pdf', { html: '<h1>Invoice</h1>', pdfOptions: { format: 'a5', landscape: true } })
 		expect(await pageSizes(a5)).toEqual([[596, 420]])
 
-		// Without pdfOptions Browser Run prints US Letter
-		const letter = await browser.quickAction('pdf', { html: '<h1>Invoice</h1>' })
+		// Without pdfOptions Browser Run prints US Letter; empty unsupported lists and unknown nested keys are accepted
+		const letter = await browser.quickAction('pdf', { html: '<h1>Invoice</h1>', cookies: [], viewport: { width: 800, height: 600, extra: 1 } })
 		expect(await pageSizes(letter)).toEqual([[612, 792]])
+	}, 30_000)
+
+	test.skipIf(!hasChrome)('viewport, emulateMediaType and addScriptTag reach the page', async () => {
+		// Each option decides the page size through CSS, so the page box shows it was applied
+		const viewport = await browser.quickAction('pdf', {
+			html: '<p>x</p>',
+			viewport: { width: 400, height: 300 },
+			addScriptTag: [{ content: `document.head.insertAdjacentHTML('beforeend', '<style>@page { size: ' + innerWidth + 'px 100px }</style>')` }],
+			pdfOptions: { preferCSSPageSize: true },
+		})
+		expect(await pageSizes(viewport)).toEqual([[300, 75]])
+
+		const screen = await browser.quickAction('pdf', {
+			html: '<style>@media screen { @page { size: 200px 100px } }</style><p>x</p>',
+			emulateMediaType: 'screen',
+			pdfOptions: { preferCSSPageSize: true },
+		})
+		expect(await pageSizes(screen)).toEqual([[150, 75]])
+	}, 30_000)
+
+	test.skipIf(!hasChrome)('actionTimeout bounds the steps after page load and stops them; the browser closes on every outcome', async () => {
+		let closes = 0
+		const openBrowser = async () => {
+			const launched = await puppeteer.launch()
+			return {
+				browser: launched,
+				close: () => {
+					closes++
+					return launched.close()
+				},
+			}
+		}
+		const started = performance.now()
+		const timedOut = await runQuickAction({}, openBrowser, 'pdf', { html: '<p>x</p>', waitForTimeout: 5_000, actionTimeout: 200 })
+		expect(performance.now() - started).toBeLessThan(4_000)
+		expect(timedOut.status).toBe(422)
+		expect((await errorBody(timedOut)).errors).toEqual([expect.objectContaining({ code: 6002, detail: 'Request timed out' })])
+
+		const printed = await runQuickAction({}, openBrowser, 'pdf', { html: '<p>x</p>', actionTimeout: 10_000 })
+		expect(printed.status).toBe(200)
+		expect(closes).toBe(2)
+
+		// A failure that is not the page's answers 500 with code 2000
+		const broken = await runQuickAction(
+			{},
+			async () => {
+				const launched = await puppeteer.launch()
+				await launched.close()
+				return { browser: launched, close: async () => void closes++ }
+			},
+			'pdf',
+			{ html: '<p>x</p>' },
+		)
+		expect(broken.status).toBe(500)
+		expect((await errorBody(broken)).errors).toEqual([{ code: 2000, message: expect.any(String) }])
+		expect(closes).toBe(3)
 	}, 30_000)
 
 	describe.skipIf(!hasChrome)('url', () => {
 		let server: ReturnType<typeof Bun.serve>
+		let lastEcho: Headers | undefined
 		beforeAll(() => {
 			server = Bun.serve({
 				port: 0,
 				hostname: '127.0.0.1',
 				async fetch(request) {
-					if (new URL(request.url).pathname === '/slow') await new Promise(r => setTimeout(r, 3_000))
+					const path = new URL(request.url).pathname
+					if (path === '/slow') await new Promise(r => setTimeout(r, 3_000))
+					if (path === '/delayed') await new Promise(r => setTimeout(r, 800))
+					if (path === '/echo') {
+						if (request.headers.get('authorization') === null) {
+							return new Response('login', { status: 401, headers: { 'www-authenticate': 'Basic realm="test"' } })
+						}
+						lastEcho = request.headers
+					}
 					return new Response('<p>page</p><p>two</p>', { headers: { 'content-type': 'text/html' } })
 				},
 			})
@@ -114,6 +187,24 @@ describe('Browser Run quickAction()', () => {
 			})
 			expect(response.status).toBe(200)
 			expect(await pageSizes(response)).toEqual([[596, 842]])
+		}, 30_000)
+
+		test('userAgent, setExtraHTTPHeaders and authenticate reach the server', async () => {
+			const response = await browser.quickAction('pdf', {
+				url: `http://127.0.0.1:${server.port}/echo`,
+				userAgent: 'lopata-test-agent',
+				setExtraHTTPHeaders: { 'x-test': 'yes' },
+				authenticate: { username: 'user', password: 'secret' },
+			})
+			expect(response.status).toBe(200)
+			expect(lastEcho?.get('user-agent')).toBe('lopata-test-agent')
+			expect(lastEcho?.get('x-test')).toBe('yes')
+			expect(lastEcho?.get('authorization')).toBe(`Basic ${btoa('user:secret')}`)
+		}, 30_000)
+
+		test('actionTimeout does not count the navigation', async () => {
+			const response = await browser.quickAction('pdf', { url: `http://127.0.0.1:${server.port}/delayed`, actionTimeout: 200 })
+			expect(response.status).toBe(200)
 		}, 30_000)
 
 		test('gotoOptions.timeout bounds the navigation; a timeout answers 422 with code 6002', async () => {

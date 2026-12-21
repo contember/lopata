@@ -14,7 +14,13 @@
 
 import { isIP } from 'node:net'
 import type { Browser } from 'puppeteer-core'
-import { type QuickActionBrowser, runQuickAction } from './browser-quick-action'
+import {
+	parseSerializedQuickActionResponse,
+	type QuickActionBrowser,
+	runQuickAction,
+	type SerializedQuickActionResponse,
+	serializeQuickActionResponse,
+} from './browser-quick-action'
 import { type CFWebSocket, type ResponseWithWebSocket, WebSocketPair } from './websocket-pair'
 
 export interface BrowserConfig {
@@ -131,8 +137,6 @@ export class BrowserRunError extends Error {
 /** Carry the connection's session (and page target) from its Fetcher to `fetch()` on the main-side binding. */
 const SESSION_HEADER = 'x-lopata-browser-run-session'
 const TARGET_HEADER = 'x-lopata-browser-run-target'
-/** Marks a worker thread's `quickAction()` call, sent to the main-side binding's `fetch()` so its body streams back. */
-const QUICK_ACTION_HEADER = 'x-lopata-browser-run-quick-action'
 
 function notSupportedLocally(feature: string): Error {
 	return new Error(`Browser Run ${feature} is not supported locally by lopata`)
@@ -477,14 +481,7 @@ export function createRemoteBrowserRunBackend(
 		acquire: async options => parseAcquireResult(await call('acquire', [options])),
 		isActive: async sessionId => (await call('getSession', [sessionId])) !== null,
 		openCdp: fetch,
-		quickAction: (action, options) =>
-			fetch(
-				new Request('https://browser-binding.invalid/quick-action', {
-					method: 'POST',
-					headers: { [QUICK_ACTION_HEADER]: '1', 'content-type': 'application/json' },
-					body: JSON.stringify({ action, options }),
-				}),
-			),
+		quickAction: async (action, options) => parseSerializedQuickActionResponse(await call('quickActionBytes', [action, options])),
 	}
 }
 
@@ -596,13 +593,6 @@ export function createBrowserRunMethods(backend: BrowserRunBackend, config: Brow
 	}
 }
 
-/** Run a quick action a worker thread sent through `fetch()` (see `createRemoteBrowserRunBackend`). */
-async function quickActionFromRequest(config: BrowserConfig, request: Request): Promise<Response> {
-	const body: unknown = await request.json()
-	if (!isRecord(body)) throw new Error(`Unexpected Browser Run quick action request: ${JSON.stringify(body)}`)
-	return runQuickAction(config, openQuickActionBrowser, body.action, body.options)
-}
-
 /** Answer a connection Fetcher's upgrade request with a 101 carrying a WebSocket bridged to CDP. */
 async function openCdpFromRequest(sessions: BrowserRunSessions, request: Request): Promise<ResponseWithWebSocket> {
 	const sessionId = request.headers.get(SESSION_HEADER)
@@ -630,7 +620,9 @@ export function createBrowserRunBinding(config: BrowserConfig, sessions: Browser
 		listSessions: async (options: BrowserRunListOptions = {}): Promise<BrowserRunSession[]> => sessions.list(options),
 		history: async (options: BrowserRunListOptions = {}): Promise<BrowserRunSession[]> => sessions.history(options),
 		closeSession: (sessionId: string): Promise<BrowserRunCloseSessionResult> => sessions.close(sessionId),
-		fetch: (request: Request): Promise<Response> =>
-			request.headers.has(QUICK_ACTION_HEADER) ? quickActionFromRequest(config, request) : openCdpFromRequest(sessions, request),
+		fetch: (request: Request): Promise<Response> => openCdpFromRequest(sessions, request),
+		/** `quickAction()` of a worker or Durable Object thread: a Response cannot cross the thread, its parts can. */
+		quickActionBytes: async (action: string, options?: unknown): Promise<SerializedQuickActionResponse> =>
+			serializeQuickActionResponse(await backend.quickAction(action, options)),
 	}
 }

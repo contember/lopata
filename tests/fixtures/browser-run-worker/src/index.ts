@@ -161,7 +161,7 @@ export default {
 			return new Response(title)
 		}
 
-		// Quick actions answer with the Browser Run Response as is, its body streamed through
+		// Quick actions answer with the Browser Run Response as is
 		if (url.pathname === '/quick-action/pdf') return env.BROWSER.quickAction('pdf', INVOICE_PDF)
 		if (url.pathname === '/quick-action/invalid') return env.BROWSER.quickAction('pdf', { html: '<p></p>', pdfOptions: { format: 'b5' } })
 		if (url.pathname === '/quick-action/do') {

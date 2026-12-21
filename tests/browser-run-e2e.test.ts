@@ -74,7 +74,7 @@ describe.skipIf(!hasChrome)('Browser Run binding over raw CDP (worker-thread run
 		expect(await res.json()).toEqual({ found: true, product: expect.stringContaining('Chrome') })
 	}, 30_000)
 
-	test("quickAction('pdf') streams the PDF from main to the worker and the Durable Object threads", async () => {
+	test("quickAction('pdf') brings the PDF from main to the worker and the Durable Object threads", async () => {
 		for (const path of ['/quick-action/pdf', '/quick-action/do']) {
 			const res = await get(`${base}${path}`)
 			expect(res.headers.get('content-type')).toBe('application/pdf')
