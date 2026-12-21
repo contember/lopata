@@ -1,0 +1,153 @@
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { existsSync } from 'node:fs'
+import puppeteer from 'puppeteer'
+import { BrowserRunSessions, createBrowserRunBinding } from '../src/bindings/browser'
+
+const hasChrome = existsSync(puppeteer.executablePath())
+
+/** The page boxes of a PDF in points, e.g. `[[595.92, 420]]` for one A5 landscape page. */
+async function pageSizes(response: Response): Promise<number[][]> {
+	const text = Buffer.from(await response.arrayBuffer()).toString('latin1')
+	expect(text.startsWith('%PDF-')).toBe(true)
+	return [...text.matchAll(/\/MediaBox\s*\[0 0 ([\d.]+) ([\d.]+)\]/g)].map(match => [Math.round(Number(match[1])), Math.round(Number(match[2]))])
+}
+
+/** The `{ success: false, errors }` body of a Browser Run error answer. */
+async function errorBody(response: Response): Promise<{ success: unknown; errors: unknown[] }> {
+	const body: unknown = await response.json()
+	if (typeof body !== 'object' || body === null || !('errors' in body) || !Array.isArray(body.errors) || !('success' in body)) {
+		throw new Error(`Not a Browser Run error body: ${JSON.stringify(body)}`)
+	}
+	return { success: body.success, errors: body.errors }
+}
+
+describe('Browser Run quickAction()', () => {
+	const browser = createBrowserRunBinding({}, new BrowserRunSessions())
+
+	test('invalid options answer 400 with every issue, before any browser starts', async () => {
+		const response = await browser.quickAction('pdf', {
+			url: 'https://example.com',
+			html: '<p>both</p>',
+			pdfOption: {},
+			gotoOptions: { timeout: 90_000, waitUntil: 'idle' },
+			addStyleTag: [{}],
+			pdfOptions: { format: 'b5', scale: 3, margin: { top: true } },
+		})
+		expect(response.status).toBe(400)
+		expect(response.headers.get('X-Browser-Ms-Used')).toBe('0')
+		const body = await errorBody(response)
+		expect(body.success).toBe(false)
+		expect(body.errors).toEqual(
+			expect.arrayContaining([
+				{ path: '', message: 'Unrecognized key: "pdfOption"' },
+				{ path: 'url', message: 'url and html cannot be set at the same time, please remove one of them' },
+				{ path: 'gotoOptions.timeout', message: 'Timeout cannot exceed 60000ms.' },
+				{ path: 'gotoOptions.waitUntil', message: expect.stringContaining('Invalid option') },
+				{ path: 'addStyleTag.0', message: "Each style tag must have either 'content' or 'url' defined." },
+				{ path: 'pdfOptions.format', message: expect.stringContaining('"a4"') },
+				{ path: 'pdfOptions.scale', message: 'Too big: expected number to be <=2' },
+				{ path: 'pdfOptions.margin.top', message: 'Invalid input: expected string or number, received boolean' },
+			]),
+		)
+		expect(body.errors).toHaveLength(8)
+
+		const missing = await browser.quickAction('pdf', {})
+		expect(missing.status).toBe(400)
+		expect((await errorBody(missing)).errors).toEqual([{ path: 'url', message: "Either 'url' or 'html' is required." }])
+
+		const fileUrl = await browser.quickAction('pdf', { url: 'file:///etc/passwd' })
+		expect((await errorBody(fileUrl)).errors).toEqual([{ path: 'url', message: 'chrome://, javascript:, and file:// URLs are not allowed' }])
+	})
+
+	test('what lopata cannot do throws instead of answering', async () => {
+		await expect(browser.quickAction('print', { html: '<p></p>' })).rejects.toThrow('Invalid quick action: print')
+		await expect(browser.quickAction('screenshot', { html: '<p></p>' })).rejects.toThrow(
+			"Browser Run quickAction('screenshot') is not supported locally by lopata",
+		)
+		await expect(browser.quickAction('pdf', { html: '<p></p>', cookies: [] })).rejects.toThrow(
+			'Browser Run quickAction() option "cookies" is not supported locally by lopata',
+		)
+		await expect(browser.quickAction('pdf', { html: '<p></p>', browser: 'kitesurf' })).rejects.toThrow('"browser: kitesurf" is not supported locally')
+		await expect(browser.quickAction('pdf')).rejects.toThrow("Cannot read properties of undefined (reading 'url')")
+	})
+
+	test.skipIf(!hasChrome)('html with addStyleTag and pdfOptions renders a PDF as a streamed application/pdf Response', async () => {
+		const response = await browser.quickAction('pdf', {
+			html: '<h1>Invoice</h1>',
+			// The style tag sets the page size, so the page box proves it reached the page before printing
+			addStyleTag: [{ content: '@page { size: 400px 200px }' }],
+			pdfOptions: { preferCSSPageSize: true, printBackground: true },
+		})
+		expect(response.status).toBe(200)
+		expect(response.headers.get('content-type')).toBe('application/pdf')
+		expect(Number(response.headers.get('X-Browser-Ms-Used'))).toBeGreaterThan(0)
+		expect(response.body).toBeInstanceOf(ReadableStream)
+		expect(await pageSizes(response)).toEqual([[300, 150]])
+
+		const a5 = await browser.quickAction('pdf', { html: '<h1>Invoice</h1>', pdfOptions: { format: 'a5', landscape: true } })
+		expect(await pageSizes(a5)).toEqual([[596, 420]])
+
+		// Without pdfOptions Browser Run prints US Letter
+		const letter = await browser.quickAction('pdf', { html: '<h1>Invoice</h1>' })
+		expect(await pageSizes(letter)).toEqual([[612, 792]])
+	}, 30_000)
+
+	describe.skipIf(!hasChrome)('url', () => {
+		let server: ReturnType<typeof Bun.serve>
+		beforeAll(() => {
+			server = Bun.serve({
+				port: 0,
+				hostname: '127.0.0.1',
+				async fetch(request) {
+					if (new URL(request.url).pathname === '/slow') await new Promise(r => setTimeout(r, 3_000))
+					return new Response('<p>page</p><p>two</p>', { headers: { 'content-type': 'text/html' } })
+				},
+			})
+		})
+		afterAll(() => server.stop(true))
+
+		test('goto(url) renders the page', async () => {
+			const response = await browser.quickAction('pdf', {
+				url: `http://127.0.0.1:${server.port}/`,
+				gotoOptions: { waitUntil: 'load' },
+				pdfOptions: { format: 'a4' },
+			})
+			expect(response.status).toBe(200)
+			expect(await pageSizes(response)).toEqual([[596, 842]])
+		}, 30_000)
+
+		test('gotoOptions.timeout bounds the navigation; a timeout answers 422 with code 6002', async () => {
+			const response = await browser.quickAction('pdf', { url: `http://127.0.0.1:${server.port}/slow`, gotoOptions: { timeout: 300 } })
+			expect(response.status).toBe(422)
+			expect(response.headers.get('X-Browser-Ms-Used')).toBe('0')
+			expect(await response.json()).toEqual({
+				success: false,
+				errors: [{
+					code: 6002,
+					message: 'A timeout was reached. Check gotoOptions/waitForSelector/waitForTimeout/actionTimeout options.',
+					detail: expect.stringContaining('Navigation timeout of 300 ms exceeded'),
+				}],
+			})
+		}, 30_000)
+
+		test('a waitForSelector that times out answers 422; with bestAttempt the page prints as it is', async () => {
+			const options = { url: `http://127.0.0.1:${server.port}/`, waitForSelector: { selector: '#never', timeout: 300 } }
+			const failed = await browser.quickAction('pdf', options)
+			expect(failed.status).toBe(422)
+			expect((await errorBody(failed)).errors).toEqual([expect.objectContaining({ code: 6002 })])
+
+			const response = await browser.quickAction('pdf', { ...options, bestAttempt: true })
+			expect(response.status).toBe(200)
+			expect(await pageSizes(response)).toEqual([[612, 792]])
+		}, 30_000)
+
+		test('a refused connection answers 422 with code 5008', async () => {
+			const closed = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response() })
+			const port = closed.port
+			await closed.stop(true)
+			const response = await browser.quickAction('pdf', { url: `http://127.0.0.1:${port}/` })
+			expect(response.status).toBe(422)
+			expect((await errorBody(response)).errors).toEqual([{ code: 5008, message: 'Server refused connection.', detail: '' }])
+		}, 30_000)
+	})
+})

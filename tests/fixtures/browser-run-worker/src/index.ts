@@ -22,6 +22,7 @@ interface BrowserRun {
 	listSessions(): Promise<{ sessionId: string }[]>
 	history(): Promise<{ sessionId: string; closeReasonText?: string }[]>
 	closeSession(sessionId: string): Promise<{ status: string }>
+	quickAction(action: string, options?: unknown): Promise<Response>
 }
 
 interface Env {
@@ -74,10 +75,18 @@ async function loadedTitle(send: CdpSend, sessionId?: string): Promise<string> {
 	throw new Error('The page did not load')
 }
 
+/** The style tag sets a 400 x 200 px page, so the PDF's page box shows that it reached the page. */
+const INVOICE_PDF = {
+	html: '<h1>Invoice</h1>',
+	addStyleTag: [{ content: '@page { size: 400px 200px }' }],
+	pdfOptions: { preferCSSPageSize: true, printBackground: true },
+}
+
 export class SessionInspector {
 	constructor(_state: unknown, private env: Env) {}
 
 	async fetch(request: Request): Promise<Response> {
+		if (new URL(request.url).pathname === '/quick-action') return this.env.BROWSER.quickAction('pdf', INVOICE_PDF)
 		const sessionId = new URL(request.url).searchParams.get('id') ?? ''
 		const session = await this.env.BROWSER.getSession(sessionId)
 		const { socket, send } = await openCdp(await this.env.BROWSER.connectSession(sessionId))
@@ -150,6 +159,16 @@ export default {
 			const title = await page.title()
 			await browser.close()
 			return new Response(title)
+		}
+
+		// Quick actions answer with the Browser Run Response as is, its body streamed through
+		if (url.pathname === '/quick-action/pdf') return env.BROWSER.quickAction('pdf', INVOICE_PDF)
+		if (url.pathname === '/quick-action/invalid') return env.BROWSER.quickAction('pdf', { html: '<p></p>', pdfOptions: { format: 'b5' } })
+		if (url.pathname === '/quick-action/do') {
+			return env.INSPECTOR.get(env.INSPECTOR.idFromName('inspector')).fetch('http://do/quick-action')
+		}
+		if (url.pathname === '/quick-action/unsupported') {
+			return env.BROWSER.quickAction('screenshot', { html: '<p></p>' }).catch((error: Error) => new Response(error.message, { status: 501 }))
 		}
 
 		return new Response('not found', { status: 404 })
