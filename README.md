@@ -483,13 +483,14 @@ socket.send(JSON.stringify({ id: 1, method: 'Browser.getVersion' }))
 await env.BROWSER.closeSession(sessionId)
 ```
 
-| Method                                                                    | Locally                                                                                                                                        |
-| ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `acquire()`, `launch()`                                                   | Launches a browser. `keepAlive` (default 60 s, 10 s – 20 min) closes a session that receives no CDP command. `targets: true` lists its targets |
-| `connectSession(sessionId, { targetId? })`                                | Browser-level CDP endpoint, or `/devtools/page/<targetId>` with a `targetId`                                                                   |
-| `getSession()`, `listSessions()`, `history()`                             | Active sessions; `history()` also lists closed ones with `NormalClosure`, `BrowserIdle` or `ChromiumCrashed`                                   |
-| `closeSession()`                                                          | Closes the sockets and the browser, returns `{ status: 'closed' }`                                                                             |
-| `quickAction()`, `getLiveView()`, `limits()`, `devtools.*`, raw `fetch()` | Throw "not supported locally"                                                                                                                  |
+| Method                                                                        | Locally                                                                                                                                        |
+| ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `acquire()`, `launch()`                                                       | Launches a browser. `keepAlive` (default 60 s, 10 s – 20 min) closes a session that receives no CDP command. `targets: true` lists its targets |
+| `connectSession(sessionId, { targetId? })`                                    | Browser-level CDP endpoint, or `/devtools/page/<targetId>` with a `targetId`                                                                   |
+| `getSession()`, `listSessions()`, `history()`                                 | Active sessions; `history()` also lists closed ones with `NormalClosure`, `BrowserIdle` or `ChromiumCrashed`                                   |
+| `closeSession()`                                                              | Closes the sockets and the browser, returns `{ status: 'closed' }`                                                                             |
+| `quickAction('pdf', options)`                                                 | Renders a PDF in a Chrome of its own, see [Quick actions](#quick-actions)                                                                      |
+| Other quick actions, `getLiveView()`, `limits()`, `devtools.*`, raw `fetch()` | Throw "not supported locally"                                                                                                                  |
 
 - Sessions live in the lopata process: they survive a reload, and every worker and Durable Object sees the same sessions.
 - A session ends with its browser. When the Chrome exits, crashes or restarts, the session leaves `listSessions()`,
@@ -522,6 +523,35 @@ Configure the browser with `browser` in `lopata.config.ts`, or with the `browser
 - Chrome answers DevTools requests only when their `Host` header is an IP address or `localhost`. For an endpoint with a
   hostname (`chrome`), lopata sends `Host: localhost:<port>`.
 - `@cloudflare/puppeteer` keeps working: `puppeteer.launch(env.BROWSER)` returns a local puppeteer `Browser`.
+
+#### Quick actions
+
+`quickAction('pdf', options)` renders a page to PDF and answers with a `Response` like Browser Run's:
+
+```ts
+const response = await env.BROWSER.quickAction('pdf', {
+	html: '<h1>Invoice</h1>',
+	addStyleTag: [{ content: '@page { size: A4 }' }],
+	pdfOptions: { preferCSSPageSize: true, printBackground: true },
+})
+// 200 with the PDF, or a JSON error with its status: pass it on as is
+return response
+```
+
+- Each call launches its own Chrome (with `wsEndpoint` / `httpEndpoint`: a fresh browser context in the external one) and
+  closes it once the PDF is printed, about 1 s per PDF.
+- `200` carries the PDF as `application/pdf`; a worker or Durable Object thread receives it in one message once printed. Errors answer as JSON
+  `{ success: false, errors: [...] }`: `400` for invalid options (unknown keys, both or neither of `url` / `html`, values
+  out of range), `422` with Cloudflare's codes when the page fails (`5008` connection refused, `6002` timeout, …), `500`
+  otherwise. `X-Browser-Ms-Used` is set below `500`.
+- Supported options: `url` or `html`, `addStyleTag`, `addScriptTag`, `gotoOptions` (default `domcontentloaded`, 30 s; for
+  `html` they apply to `setContent` when given), `pdfOptions` (default format `letter`), `viewport`, `userAgent`,
+  `emulateMediaType`, `setExtraHTTPHeaders`, `setJavaScriptEnabled`, `authenticate`, `waitForSelector`, `waitForTimeout`,
+  `bestAttempt` and `actionTimeout` (it bounds the steps after page load; without it they get 60 s). `url` takes `http:`,
+  `https:` and `data:` only. `cacheTTL` is validated and ignored (nothing is cached).
+- Throw "not supported locally": the `screenshot`, `content`, `scrape`, `links`, `snapshot`, `json`, `markdown` and
+  `accessibilityTree` actions, the `cookies`, `rejectRequestPattern`, `allowRequestPattern`, `rejectResourceTypes` and
+  `allowResourceTypes` options (an empty list is fine), and `browser: 'kitesurf'`. A Chrome that cannot start throws as well.
 
 See [FEATURES.md](FEATURES.md) for the full feature list and [recently added Cloudflare features](FEATURES.md#recently-added-cloudflare-features) for their local behavior and limitations.
 

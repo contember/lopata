@@ -13,6 +13,14 @@
  */
 
 import { isIP } from 'node:net'
+import type { Browser } from 'puppeteer-core'
+import {
+	parseSerializedQuickActionResponse,
+	type QuickActionBrowser,
+	runQuickAction,
+	type SerializedQuickActionResponse,
+	serializeQuickActionResponse,
+} from './browser-quick-action'
 import { type CFWebSocket, type ResponseWithWebSocket, WebSocketPair } from './websocket-pair'
 
 export interface BrowserConfig {
@@ -234,6 +242,24 @@ async function startBrowser(config: BrowserConfig): Promise<LocalBrowser> {
 	return { cdpEndpoint: browser.wsEndpoint(), close: () => browser.close() }
 }
 
+/** A puppeteer Browser: connected to the configured external Chrome, or a Chrome launched for the caller. */
+async function openPuppeteerBrowser(config: BrowserConfig): Promise<{ browser: Browser; external: boolean }> {
+	const external = await externalWsEndpoint(config)
+	if (external) {
+		const puppeteer = await import('puppeteer-core')
+		return { browser: await puppeteer.default.connect({ browserWSEndpoint: external, headers: devtoolsHeaders(external) }), external: true }
+	}
+	const puppeteer = await import('puppeteer')
+	const browser = await puppeteer.default.launch({ headless: config.headless ?? true, executablePath: config.executablePath })
+	return { browser, external: false }
+}
+
+/** The browser of one quick action; an external Chrome is shared, so the action only disconnects from it. */
+async function openQuickActionBrowser(config: BrowserConfig): Promise<QuickActionBrowser> {
+	const { browser, external } = await openPuppeteerBrowser(config)
+	return { browser, close: () => (external ? browser.disconnect() : browser.close()) }
+}
+
 function pageEndpoint(cdpEndpoint: string, targetId: string): string {
 	const url = new URL(cdpEndpoint)
 	url.pathname = `/devtools/page/${encodeURIComponent(targetId)}`
@@ -443,6 +469,7 @@ export interface BrowserRunBackend {
 	isActive(sessionId: string): Promise<boolean>
 	/** Handle a connection Fetcher's upgrade request (it carries the session headers). */
 	openCdp(request: Request): Promise<ResponseWithWebSocket>
+	quickAction(action: unknown, options: unknown): Promise<Response>
 }
 
 /** Backend for a worker thread: `call`/`fetch` reach the main-side binding from `createBrowserRunBinding`. */
@@ -454,6 +481,7 @@ export function createRemoteBrowserRunBackend(
 		acquire: async options => parseAcquireResult(await call('acquire', [options])),
 		isActive: async sessionId => (await call('getSession', [sessionId])) !== null,
 		openCdp: fetch,
+		quickAction: async (action, options) => parseSerializedQuickActionResponse(await call('quickActionBytes', [action, options])),
 	}
 }
 
@@ -488,17 +516,7 @@ export class PuppeteerShim {
 
 	/** Launch a new browser and return a puppeteer Browser instance. */
 	async launch(opts?: { keep_alive?: number }): Promise<any> {
-		const external = await externalWsEndpoint(this.config)
-		if (external) {
-			const puppeteer = await import('puppeteer-core')
-			this._browser = await puppeteer.default.connect({ browserWSEndpoint: external, headers: devtoolsHeaders(external) })
-			return this._browser
-		}
-		const puppeteer = await import('puppeteer')
-		this._browser = await puppeteer.default.launch({
-			headless: this.config.headless ?? true,
-			executablePath: this.config.executablePath,
-		})
+		this._browser = (await openPuppeteerBrowser(this.config)).browser
 		return this._browser
 	}
 
@@ -561,7 +579,7 @@ export function createBrowserRunMethods(backend: BrowserRunBackend, config: Brow
 		},
 		limits: unsupported('limits()'),
 		getLiveView: unsupported('getLiveView()'),
-		quickAction: unsupported('quickAction()'),
+		quickAction: (action: string, options?: unknown): Promise<Response> => backend.quickAction(action, options),
 		devtools: {
 			getVersion: unsupported('devtools.getVersion()'),
 			getProtocol: unsupported('devtools.getProtocol()'),
@@ -594,6 +612,7 @@ export function createBrowserRunBinding(config: BrowserConfig, sessions: Browser
 		acquire: options => sessions.acquire(config, options),
 		isActive: async sessionId => sessions.get(sessionId) !== null,
 		openCdp: request => openCdpFromRequest(sessions, request),
+		quickAction: (action, options) => runQuickAction(config, openQuickActionBrowser, action, options),
 	}
 	return {
 		...createBrowserRunMethods(backend, config),
@@ -602,5 +621,8 @@ export function createBrowserRunBinding(config: BrowserConfig, sessions: Browser
 		history: async (options: BrowserRunListOptions = {}): Promise<BrowserRunSession[]> => sessions.history(options),
 		closeSession: (sessionId: string): Promise<BrowserRunCloseSessionResult> => sessions.close(sessionId),
 		fetch: (request: Request): Promise<Response> => openCdpFromRequest(sessions, request),
+		/** `quickAction()` of a worker or Durable Object thread: a Response cannot cross the thread, its parts can. */
+		quickActionBytes: async (action: string, options?: unknown): Promise<SerializedQuickActionResponse> =>
+			serializeQuickActionResponse(await backend.quickAction(action, options)),
 	}
 }

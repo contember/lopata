@@ -17,7 +17,6 @@ describe('Browser Run binding', () => {
 		const browser = createBrowserRunBinding({}, sessions)
 		await expect(browser.connectSession('missing')).rejects.toThrow('Browser Run session "missing" is not active')
 		await expect(browser.closeSession('missing')).rejects.toThrow('Browser Run session "missing" not found')
-		await expect(browser.quickAction()).rejects.toThrow('Browser Run quickAction() is not supported locally by lopata')
 		await expect(browser.limits()).rejects.toThrow('Browser Run limits() is not supported locally by lopata')
 		await expect(browser.getLiveView()).rejects.toThrow('Browser Run getLiveView() is not supported locally by lopata')
 		await expect(browser.devtools.listTargets()).rejects.toThrow('Browser Run devtools.listTargets() is not supported locally by lopata')

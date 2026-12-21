@@ -74,6 +74,29 @@ describe.skipIf(!hasChrome)('Browser Run binding over raw CDP (worker-thread run
 		expect(await res.json()).toEqual({ found: true, product: expect.stringContaining('Chrome') })
 	}, 30_000)
 
+	test("quickAction('pdf') brings the PDF from main to the worker and the Durable Object threads", async () => {
+		for (const path of ['/quick-action/pdf', '/quick-action/do']) {
+			const res = await get(`${base}${path}`)
+			expect(res.headers.get('content-type')).toBe('application/pdf')
+			expect(Number(res.headers.get('x-browser-ms-used'))).toBeGreaterThan(0)
+			const pdf = Buffer.from(await res.arrayBuffer()).toString('latin1')
+			expect(pdf.startsWith('%PDF-')).toBe(true)
+			expect(pdf).toContain('/MediaBox [0 0 300 150]')
+		}
+	}, 30_000)
+
+	test('quickAction() errors cross the thread: a 400 answer as a Response, an unsupported action as a throw', async () => {
+		const invalid = await fetch(`${base}/quick-action/invalid`)
+		expect(invalid.status).toBe(400)
+		expect(await invalid.json()).toEqual({
+			success: false,
+			errors: [{ path: 'pdfOptions.format', message: expect.stringContaining('Invalid option') }],
+		})
+		const unsupported = await fetch(`${base}/quick-action/unsupported`)
+		expect(unsupported.status).toBe(501)
+		expect(await unsupported.text()).toBe("Browser Run quickAction('screenshot') is not supported locally by lopata")
+	}, 30_000)
+
 	test('the legacy @cloudflare/puppeteer shim still launches a puppeteer Browser', async () => {
 		const res = await get(`${base}/puppeteer`)
 		expect(await res.text()).toBe('Hello from lopata')

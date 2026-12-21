@@ -297,7 +297,7 @@ export function buildEnv(
 		env[config.browser.binding] = instrumentBinding(createBrowserRunBinding(browserConfig ?? {}), {
 			type: 'browser',
 			name: config.browser.binding,
-			methods: ['acquire', 'launch', 'connectSession', 'getSession', 'listSessions', 'history', 'closeSession'],
+			methods: ['acquire', 'launch', 'connectSession', 'quickAction', 'quickActionBytes', 'getSession', 'listSessions', 'history', 'closeSession'],
 		})
 	}
 
