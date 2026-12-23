@@ -1,7 +1,4 @@
 import { Database } from 'bun:sqlite'
-import { mkdtempSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { LocalD1Database } from '../bindings/d1'
 import type { DurableObjectNamespaceImpl } from '../bindings/durable-object'
 import { SqliteKVNamespace } from '../bindings/kv'
@@ -13,6 +10,7 @@ import type { CompatibilitySelection } from '../compatibility'
 import type { WranglerConfig } from '../config'
 import { runMigrations } from '../db'
 import type { Clock } from './clock'
+import { createTestTmpDir } from './tmp-dir'
 import type { BindingSpec } from './types'
 
 interface ServiceBindingEntry {
@@ -62,7 +60,7 @@ export function buildTestEnv(
 		if (spec === 'kv') {
 			env[bindingName] = new SqliteKVNamespace(db, bindingName, undefined, clock)
 		} else if (spec === 'r2') {
-			const tmpDir = mkdtempSync(join(tmpdir(), 'lopata-test-r2-'))
+			const tmpDir = createTestTmpDir('r2-')
 			tmpDirs.push(tmpDir)
 			env[bindingName] = new FileR2Bucket(db, bindingName, tmpDir, undefined, compatibility)
 		} else if (spec === 'd1') {
