@@ -490,6 +490,9 @@ function connectionFetcher(backend: BrowserRunBackend, sessionId: string, target
 		fetch: (input, init) => {
 			const request = input instanceof Request ? new Request(input, init) : new Request(input.toString(), init)
 			const headers = new Headers(request.headers)
+			// A forwarded client request may carry its own; without a targetId its target would survive
+			headers.delete(SESSION_HEADER)
+			headers.delete(TARGET_HEADER)
 			headers.set(SESSION_HEADER, sessionId)
 			if (targetId !== undefined) headers.set(TARGET_HEADER, targetId)
 			return backend.openCdp(new Request(request, { headers }))

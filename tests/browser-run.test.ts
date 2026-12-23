@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync } from 'node:fs'
 import puppeteer from 'puppeteer'
-import { BrowserRunSessions, createBrowserRunBinding } from '../src/bindings/browser'
+import { BrowserRunSessions, createBrowserRunBinding, createBrowserRunMethods } from '../src/bindings/browser'
 
 const hasChrome = existsSync(puppeteer.executablePath())
 
@@ -57,4 +57,39 @@ describe('Browser Run binding', () => {
 		await closed
 		expect(await browser.getSession(connection.sessionId)).toBeNull()
 	}, 15_000)
+})
+
+describe('Browser Run connection headers', () => {
+	const SESSION = 'x-lopata-browser-run-session'
+	const TARGET = 'x-lopata-browser-run-target'
+
+	/** Forward a client request that carries its own routing headers and return the headers lopata routes by. */
+	async function forward(targetId: string | undefined): Promise<{ session: string | null; target: string | null }> {
+		const routed: Request[] = []
+		const browser = createBrowserRunMethods({
+			acquire: async () => ({ sessionId: 'own-session' }),
+			isActive: async () => true,
+			openCdp: async request => {
+				routed.push(request)
+				return new Response()
+			},
+			quickAction: async () => new Response(),
+		}, {})
+		const { webSocket } = await browser.connectSession('own-session', { targetId })
+		await webSocket.fetch(
+			new Request('https://browser-binding.invalid', {
+				headers: { Upgrade: 'websocket', [SESSION]: 'foreign-session', [TARGET]: 'foreign-target' },
+			}),
+		)
+		expect(routed).toHaveLength(1)
+		return { session: routed[0]!.headers.get(SESSION), target: routed[0]!.headers.get(TARGET) }
+	}
+
+	test('a client request cannot choose the page target of a browser-level connection', async () => {
+		expect(await forward(undefined)).toEqual({ session: 'own-session', target: null })
+	})
+
+	test('a client request cannot replace the page target of a target connection', async () => {
+		expect(await forward('own-target')).toEqual({ session: 'own-session', target: 'own-target' })
+	})
 })
