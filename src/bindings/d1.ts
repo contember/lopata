@@ -2,7 +2,7 @@ import { Database, type SQLQueryBindings } from 'bun:sqlite'
 import { existsSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { runStatements, splitStatements } from './sql-split'
-import { openTransaction, runInTransaction } from './sqlite-transaction'
+import { type OpenTransaction, openTransaction, runInTransaction } from './sqlite-transaction'
 
 interface D1Meta {
 	duration: number
@@ -161,7 +161,12 @@ async function runBatchSerially<T>(db: Database, statements: LocalD1PreparedStat
 	const unlock = await acquireDbLock(db)
 	try {
 		const results: D1Result<T>[] = []
-		const transaction = openTransaction(db)
+		let transaction: OpenTransaction
+		try {
+			transaction = openTransaction(db)
+		} catch (e) {
+			throw d1Error(e)
+		}
 		try {
 			for (const stmt of statements) {
 				// Awaits because the tracing proxy makes `allUnlocked` async; safe only because this

@@ -1,11 +1,15 @@
-import { Database } from 'bun:sqlite'
+import { Database, SQLiteError } from 'bun:sqlite'
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openD1Database } from '../src/bindings/d1'
-import { DurableObjectBase, DurableObjectNamespaceImpl, SqliteDurableObjectStorage } from '../src/bindings/durable-object'
-import { isDatabaseLocked } from '../src/bindings/sqlite-transaction'
+import { LocalD1Database, openD1Database } from '../src/bindings/d1'
+import {
+	DurableObjectBase,
+	DurableObjectNamespaceImpl,
+	type DurableObjectStateImpl,
+	SqliteDurableObjectStorage,
+} from '../src/bindings/durable-object'
 import { runMigrations } from '../src/db'
 
 /** Alarms and transactions on a database that a second connection writes to, as the threads of `lopata dev` do. */
@@ -41,7 +45,7 @@ function writeFromOther(): boolean {
 		other.run('INSERT INTO other_writes VALUES (1)')
 		return true
 	} catch (e) {
-		if (!isDatabaseLocked(e)) throw e
+		if (!(e instanceof SQLiteError) || e.code !== 'SQLITE_BUSY') throw e
 		return false
 	}
 }
@@ -62,27 +66,46 @@ describe('alarms', () => {
 	})
 
 	/** The object `a` with the given `alarm()`; it restores a stored alarm, as a start of the process does. */
-	function openObject(alarm: (storage: SqliteDurableObjectStorage, retryCount: number) => Promise<void>) {
+	function openObject(
+		alarm: (storage: SqliteDurableObjectStorage, retryCount: number, ctx: DurableObjectStateImpl) => Promise<void>,
+		start: (ctx: DurableObjectStateImpl) => void = () => {},
+	) {
 		const namespace = new DurableObjectNamespaceImpl(db, 'Alarms', dir, { evictionTimeoutMs: 0 })
 		namespaces.push(namespace)
-		class AlarmObject extends DurableObjectBase {
-			async alarm(info?: { retryCount: number }) {
-				await alarm(this.ctx.storage, info?.retryCount ?? 0)
+		const storages: SqliteDurableObjectStorage[] = []
+		const load = () => {
+			class AlarmObject extends DurableObjectBase {
+				constructor(ctx: DurableObjectStateImpl, env: unknown) {
+					super(ctx, env)
+					storages.push(ctx.storage)
+					start(ctx)
+				}
+				async alarm(info?: { retryCount: number }) {
+					await alarm(this.ctx.storage, info?.retryCount ?? 0, this.ctx)
+				}
+				async schedule(time: number) {
+					await this.ctx.storage.setAlarm(time)
+				}
+				async touch() {}
 			}
-			async schedule(time: number) {
-				await this.ctx.storage.setAlarm(time)
-			}
+			namespace._setClass(AlarmObject, {})
 		}
-		namespace._setClass(AlarmObject, {})
+		load()
 		const id = namespace.idFromName('a')
+		const call = async (method: string, ...args: unknown[]) => {
+			const fn: unknown = Reflect.get(namespace.get(id), method)
+			if (typeof fn !== 'function') throw new Error('Missing RPC method')
+			await fn(...args)
+		}
 		return {
 			namespace,
+			/** The storages of the instances created so far. */
+			storages,
+			reload: load,
 			storedAlarm: () => new SqliteDurableObjectStorage(db, 'Alarms', id.toString()).getAlarm(),
-			async schedule(time: number) {
-				const schedule: unknown = Reflect.get(namespace.get(id), 'schedule')
-				if (typeof schedule !== 'function') throw new Error('Missing RPC method')
-				await schedule(time)
-			},
+			schedule: (time: number) => call('schedule', time),
+			touch: () => call('touch'),
+			trigger: () => namespace.triggerAlarm(id.toString()),
 		}
 	}
 
@@ -170,6 +193,88 @@ describe('alarms', () => {
 		await until(() => attempts.length === 2)
 		expect(attempts).toEqual([0, 1])
 	})
+
+	test('an alarm set between the firing and the handler is kept', async () => {
+		const later = Date.now() + 60_000
+		let runs = 0
+		const first = openObject(async () => {})
+		await first.schedule(Date.now() + 30)
+		first.namespace.destroy({ force: true })
+		const object = openObject(
+			async () => {
+				runs++
+			},
+			ctx =>
+				void ctx.blockConcurrencyWhile(async () => {
+					await Bun.sleep(20)
+					await ctx.storage.setAlarm(later)
+				}),
+		)
+		await until(() => runs === 1)
+		await Bun.sleep(20)
+		expect(await object.storedAlarm()).toBe(later)
+	})
+
+	test('a handled alarm does not come back when an unrelated open transaction rolls back', async () => {
+		let runs = 0
+		const release = Promise.withResolvers<void>()
+		const object = openObject(async () => {
+			runs++
+		})
+		await object.schedule(Date.now() + 30)
+		const [storage] = object.storages
+		if (!storage) throw new Error('Missing storage')
+		const transaction = storage.transaction(async txn => {
+			await txn.put('a', 1)
+			await release.promise
+			throw new Error('undo')
+		})
+		await until(() => runs === 1)
+		release.resolve()
+		await expect(transaction).rejects.toThrow('undo')
+		await Bun.sleep(100)
+		expect(runs).toBe(1)
+		expect(await object.storedAlarm()).toBeNull()
+	})
+
+	test('an alarm triggered again while it runs is deleted after the runs', async () => {
+		const object = openObject(() => Bun.sleep(40))
+		await object.schedule(Date.now() + 60_000)
+		await Promise.all([object.trigger(), Bun.sleep(10).then(object.trigger)])
+		expect(await object.storedAlarm()).toBeNull()
+	})
+
+	test('an instance created by a reload does not see the alarm the previous one still handles', async () => {
+		const release = Promise.withResolvers<void>()
+		let runs = 0
+		const object = openObject(async () => {
+			runs++
+			await release.promise
+		})
+		await object.schedule(Date.now() + 10)
+		await until(() => runs === 1)
+		object.reload()
+		await object.touch()
+		expect(object.storages).toHaveLength(2)
+		expect(await object.storages[1]?.getAlarm()).toBeNull()
+		release.resolve()
+		await Bun.sleep(20)
+		expect(runs).toBe(1)
+		expect(await object.storedAlarm()).toBeNull()
+	})
+
+	test('an alarm aborted without a retry is deleted even when the database is locked', async () => {
+		const object = openObject(async (_storage, _retryCount, ctx) => {
+			other.run('BEGIN IMMEDIATE')
+			ctx.abort('stop', { retryAlarm: false })
+		})
+		await object.schedule(Date.now() + 60_000)
+		const triggered = object.trigger()
+		await Bun.sleep(50)
+		other.run('COMMIT')
+		await triggered
+		expect(await object.storedAlarm()).toBeNull()
+	})
 })
 
 describe('a transaction that reads first and writes after another connection wrote', () => {
@@ -207,6 +312,61 @@ describe('a transaction that reads first and writes after another connection wro
 		expect(writeFromOther()).toBe(true)
 	})
 
+	test('a write after txn.rollback() is committed and leaves nothing open', async () => {
+		await storage.transaction(async txn => {
+			await txn.get('n')
+			txn.rollback()
+			await storage.put('n', 2)
+		})
+		expect(db.inTransaction).toBe(false)
+		expect(writeFromOther()).toBe(true)
+		expect(await new SqliteDurableObjectStorage(other, 'Transactions', 'a').get<number>('n')).toBe(2)
+		await storage.transaction(async txn => {
+			txn.rollback()
+			await storage.deleteAll()
+		})
+		expect(await storage.get('n')).toBeUndefined()
+	})
+
+	test('a nested transaction of another object belongs to the outer one', async () => {
+		const inner = new SqliteDurableObjectStorage(db, 'Transactions', 'b', dir)
+		const nested = () => inner.transaction(txn => txn.put('n', 1))
+		await storage.transaction(async txn => {
+			await inner.transaction(async nestedTxn => {
+				await nestedTxn.get('n')
+			})
+			expect(writeFromOther()).toBe(true)
+			await nested()
+			await txn.put('n', 2)
+			txn.rollback()
+		})
+		expect(await inner.get('n')).toBeUndefined()
+		expect(await storage.get<number>('n')).toBe(1)
+
+		await storage.transaction(async txn => {
+			await nested()
+			await txn.put('n', 2)
+		})
+		expect(await inner.get<number>('n')).toBe(1)
+		expect(await storage.get<number>('n')).toBe(2)
+		expect(db.inTransaction).toBe(false)
+	})
+
+	test('storage.transaction() locks the SQL database of the object at its first SQL write', async () => {
+		storage.sql.exec('CREATE TABLE t (n INTEGER)')
+		const second = new SqliteDurableObjectStorage(other, 'Transactions', 'a', dir)
+		await storage.transaction(async txn => {
+			await txn.put('n', 2)
+			second.sql.exec('INSERT INTO t VALUES (1)')
+			storage.sql.exec('INSERT INTO t VALUES (2)')
+		})
+		await expect(storage.transaction(async () => {
+			storage.sql.exec('INSERT INTO t VALUES (3)')
+			throw new Error('undo')
+		})).rejects.toThrow('undo')
+		expect(storage.sql.exec('SELECT n FROM t').toArray()).toEqual([{ n: 1 }, { n: 2 }])
+	})
+
 	test('D1 batch() holds the write lock from its start', async () => {
 		const d1 = openD1Database(dir, 'app')
 		await d1.prepare('CREATE TABLE t (n INTEGER)').run()
@@ -219,6 +379,11 @@ describe('a transaction that reads first and writes after another connection wro
 		})
 		await d1.batch([d1.prepare('SELECT * FROM t'), write])
 		expect((await d1.prepare('SELECT n FROM t').all()).results).toEqual([{ n: 1 }])
+
+		const impatient = new LocalD1Database(db)
+		other.run('BEGIN IMMEDIATE')
+		await expect(impatient.batch([impatient.prepare('SELECT 1')])).rejects.toThrow('D1_ERROR: database is locked')
+		other.run('COMMIT')
 		second.close()
 	})
 })

@@ -44,6 +44,12 @@ export class AbortProbe extends DurableObjectBase {
 		const retryAlarm = typeof retry === 'boolean' ? retry : undefined
 		const mode = await this.ctx.storage.get<string>('mode')
 		if (mode === 'replace') await this.ctx.storage.setAlarm(await this.ctx.storage.get<number>('replacementTime') ?? 0)
+		if (mode === 'replace in transaction') {
+			await this.ctx.storage.transaction(async txn => {
+				await txn.setAlarm(Date.now() + 60_000)
+				this.abortNow(retryAlarm)
+			})
+		}
 		if (mode === 'delete') await this.ctx.storage.deleteAlarm()
 		this.abortNow(retryAlarm)
 	}

@@ -40,6 +40,8 @@ interface WorkerConfig {
 	className: string
 	idStr: string
 	idName?: string
+	/** The stored alarm that is being handled while this thread starts. */
+	runningAlarm?: number
 }
 
 // Wait for init config from main thread, then set up the worker
@@ -137,6 +139,7 @@ async function initWorker(workerConfig: WorkerConfig) {
 	state.storage._setAlarmCallback((time: number | null) => {
 		postMessage({ type: 'alarm-set', time } satisfies DOMainMessage)
 	})
+	if (workerConfig.runningAlarm !== undefined) state.storage._setRunningAlarm(workerConfig.runningAlarm)
 	if (!config.containers?.some(container => container.class_name === workerConfig.className)) {
 		state._setAbortCallback(policy => {
 			postMessage({ type: 'do-abort', policy } satisfies DOMainMessage)
@@ -363,9 +366,9 @@ async function initWorker(workerConfig: WorkerConfig) {
 			}
 
 			case 'alarm': {
-				await state._enter()
-				try {
-					await state.storage._runAlarm(async () => {
+				await state.storage._runAlarm(cmd.time, async () => {
+					await state._enter()
+					try {
 						const alarmFn = (instance as any).alarm
 						if (typeof alarmFn === 'function') {
 							await alarmFn.call(instance, {
@@ -373,11 +376,11 @@ async function initWorker(workerConfig: WorkerConfig) {
 								isRetry: cmd.retryCount > 0,
 							})
 						}
-					})
-					return { result: { type: 'alarm' } }
-				} finally {
-					state._exit()
-				}
+					} finally {
+						state._exit()
+					}
+				})
+				return { result: { type: 'alarm' } }
 			}
 
 			case 'cleanup': {

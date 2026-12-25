@@ -14,7 +14,15 @@ import type { ContainerConfig } from './container'
 import type { DOAbortPolicy, DOExecutor, DOExecutorFactory } from './do-executor'
 import { NON_RPC_PROPS, wrapRpcReturnValue } from './rpc-stub'
 import { runStatements, stripLeadingComments } from './sql-split'
-import { isDatabaseLocked, type OpenTransaction, openTransaction, runInTransaction } from './sqlite-transaction'
+import {
+	beforeWrite,
+	isDatabaseLocked,
+	isInTransaction,
+	type OpenTransaction,
+	openTransaction,
+	openTransactionOnFirstWrite,
+	runInTransaction,
+} from './sqlite-transaction'
 import { CFWebSocket } from './websocket-pair'
 
 // --- SQL Storage Cursor ---
@@ -166,6 +174,7 @@ export class SqlStorage {
 			},
 			() => {
 				const db = this._getDb()
+				if (!/^SELECT\b/i.test(stripLeadingComments(query))) beforeWrite(db)
 				// workerd accepts several semicolon-separated statements and returns the cursor of the last one.
 				// On Cloudflare the implicit transaction around the event rolls back a failed exec(); runStatements'
 				// savepoint gives the same all-or-nothing outcome here.
@@ -278,8 +287,7 @@ export class SyncKV {
 	private namespace: string
 	private id: string
 
-	/** `beforeWrite` opens the transaction that waits for its first write, if there is one. */
-	constructor(db: Database, namespace: string, id: string, private readonly beforeWrite: () => void = () => {}) {
+	constructor(db: Database, namespace: string, id: string) {
 		this.db = db
 		this.namespace = namespace
 		this.id = id
@@ -294,14 +302,14 @@ export class SyncKV {
 	}
 
 	put(key: string, value: unknown): void {
-		this.beforeWrite()
+		beforeWrite(this.db)
 		this.db
 			.query('INSERT OR REPLACE INTO do_storage (namespace, id, key, value) VALUES (?, ?, ?, ?)')
 			.run(this.namespace, this.id, key, JSON.stringify(value))
 	}
 
 	delete(key: string): boolean {
-		this.beforeWrite()
+		beforeWrite(this.db)
 		const existing = this.db
 			.query('SELECT 1 FROM do_storage WHERE namespace = ? AND id = ? AND key = ?')
 			.get(this.namespace, this.id, key)
@@ -391,7 +399,7 @@ export class SqliteDurableObjectStorage {
 
 	get kv(): SyncKV {
 		if (!this._kv) {
-			this._kv = new SyncKV(this.db, this.namespace, this.id, () => this._beforeWrite())
+			this._kv = new SyncKV(this.db, this.namespace, this.id)
 		}
 		return this._kv
 	}
@@ -431,7 +439,7 @@ export class SqliteDurableObjectStorage {
 	async put(key: string, value: unknown, options?: StorageOptions): Promise<void>
 	async put(entries: Record<string, unknown>, options?: StorageOptions): Promise<void>
 	async put(keyOrEntries: string | Record<string, unknown>, valueOrOptions?: unknown, _options?: StorageOptions): Promise<void> {
-		this._beforeWrite()
+		beforeWrite(this.db)
 		if (typeof keyOrEntries === 'string') {
 			this.db
 				.query('INSERT OR REPLACE INTO do_storage (namespace, id, key, value) VALUES (?, ?, ?, ?)')
@@ -451,7 +459,7 @@ export class SqliteDurableObjectStorage {
 	async delete(key: string, options?: StorageOptions): Promise<boolean>
 	async delete(keys: string[], options?: StorageOptions): Promise<number>
 	async delete(keyOrKeys: string | string[], _options?: StorageOptions): Promise<boolean | number> {
-		this._beforeWrite()
+		beforeWrite(this.db)
 		if (Array.isArray(keyOrKeys)) {
 			if (keyOrKeys.length === 0) return 0
 			// Count existing keys first
@@ -476,7 +484,7 @@ export class SqliteDurableObjectStorage {
 
 	async deleteAll(_options?: StorageOptions): Promise<void> {
 		// Shared-connection transactions must not roll back deletion after its scheduler cancellation has escaped.
-		if (this.db.inTransaction || this._waitingTransaction) throw new Error('Cannot call deleteAll() within a transaction')
+		if (isInTransaction(this.db)) throw new Error('Cannot call deleteAll() within a transaction')
 		const deleteAlarm = this.compatibility.deleteAllDeletesAlarm === 'enabled'
 		this.db.transaction(() => {
 			this.db.query('DELETE FROM do_storage WHERE namespace = ? AND id = ?').run(this.namespace, this.id)
@@ -554,8 +562,7 @@ export class SqliteDurableObjectStorage {
 		const unlock = nested ? null : await acquireDbTxnLock(this.db)
 		const frame: AsyncTransactionFrame = { db: this.db, active: true }
 		try {
-			const savepoint = this._openSavepoint(!nested)
-			if (!nested) this._waitingTransaction = savepoint
+			const savepoint = this._openSavepoint(true)
 			const txn = new DurableObjectTransaction(this, () => this._rollback(savepoint))
 			try {
 				const result = await openAsyncTransactions.run([...outer, frame], () => closure(txn))
@@ -567,7 +574,6 @@ export class SqliteDurableObjectStorage {
 			}
 		} finally {
 			frame.active = false
-			if (!nested) this._waitingTransaction = null
 			unlock?.()
 		}
 	}
@@ -585,18 +591,9 @@ export class SqliteDurableObjectStorage {
 		}
 	}
 
-	/** An outermost `transaction()` that has not written to KV or the alarm yet. */
-	private _waitingTransaction: StorageSavepoint | null = null
-
-	private _beforeWrite(): void {
-		this._waitingTransaction?.openKv()
-		this._waitingTransaction = null
-	}
-
 	/** workerd keeps KV, SQL and the alarm in one database; here they live in two, so a savepoint spans both. */
-	private _openSavepoint(kvOnFirstWrite = false): StorageSavepoint {
-		this._beforeWrite()
-		return new StorageSavepoint(this.db, this.sql._getDb(), kvOnFirstWrite, this._alarmVersion, this._alarmRun)
+	private _openSavepoint(onFirstWrite = false): StorageSavepoint {
+		return new StorageSavepoint(this.db, this.sql._getDb(), onFirstWrite, this._alarmVersion, this._alarmRun)
 	}
 
 	private _rollback(savepoint: StorageSavepoint): void {
@@ -615,38 +612,32 @@ export class SqliteDurableObjectStorage {
 	/** Bumped on every alarm write, so a rollback knows whether the scheduler needs a resync. */
 	private _alarmVersion = 0
 
-	/** The alarm being handled, until the handler ends or the alarm is set or deleted. */
+	/** The alarm being handled, until it is deleted, set or its handler fails. */
 	private _alarmRun: AlarmRun | null = null
 
+	/** @internal Marks the alarm stored for `time` as being handled by an earlier executor of this object. */
+	_setRunningAlarm(time: number): void {
+		this._alarmRun = { time, active: true }
+	}
+
 	/**
-	 * @internal Runs the alarm handler. As in workerd, `getAlarm()` reports no alarm meanwhile, but the stored one is
-	 * deleted only after the handler succeeds: a process that ends before that runs it again after a restart.
+	 * @internal Runs the handler of the alarm stored for `time`. As in workerd, `getAlarm()` reports no alarm meanwhile, but
+	 * the stored one is deleted only after the handler succeeds: a process that ends before that runs it again after a restart.
 	 */
-	async _runAlarm(handler: () => Promise<void>): Promise<void> {
-		const run: AlarmRun = { time: this._readAlarm(), active: true }
-		this._alarmRun = run
+	async _runAlarm(time: number | null, handler: () => Promise<void>): Promise<void> {
+		const run: AlarmRun = { time, active: true }
+		// An alarm set since this one fired stays.
+		if (this._storedAlarm() === time) this._alarmRun = run
 		try {
 			await handler()
-			// A locked database must not fail a handler that succeeded, that would run it twice.
-			while (this._alarmRun === run && !this._deleteHandledAlarm(run)) await Bun.sleep(ALARM_LOCK_RETRY_MS)
+			await deleteFiredAlarm(this.db, this.namespace, this.id, time, () => this._alarmRun === run)
+			if (this._alarmRun === run) {
+				this._alarmVersion++
+				this._alarmRun = null
+			}
 		} finally {
 			run.active = false
 		}
-	}
-
-	/** Returns false when the database is locked. */
-	private _deleteHandledAlarm(run: AlarmRun): boolean {
-		try {
-			this.db
-				.query('DELETE FROM do_alarms WHERE namespace = ? AND id = ? AND alarm_time = ?')
-				.run(this.namespace, this.id, run.time)
-		} catch (e) {
-			if (isDatabaseLocked(e)) return false
-			throw e
-		}
-		this._alarmVersion++
-		this._alarmRun = null
-		return true
 	}
 
 	/** @internal Register callback for when alarm is set/deleted */
@@ -659,7 +650,11 @@ export class SqliteDurableObjectStorage {
 	}
 
 	private _readAlarm(): number | null {
-		if (this._alarmRun?.active) return null
+		const time = this._storedAlarm()
+		return this._alarmRun?.active && this._alarmRun.time === time ? null : time
+	}
+
+	private _storedAlarm(): number | null {
 		const row = this.db
 			.query('SELECT alarm_time FROM do_alarms WHERE namespace = ? AND id = ?')
 			.get(this.namespace, this.id) as { alarm_time: number } | null
@@ -668,7 +663,7 @@ export class SqliteDurableObjectStorage {
 
 	async setAlarm(scheduledTime: number | Date, _options?: StorageOptions): Promise<void> {
 		const time = parseAlarmTime(scheduledTime, 'DurableObjectStorage')
-		this._beforeWrite()
+		beforeWrite(this.db)
 		this.db
 			.query('INSERT OR REPLACE INTO do_alarms (namespace, id, alarm_time) VALUES (?, ?, ?)')
 			.run(this.namespace, this.id, time)
@@ -678,7 +673,7 @@ export class SqliteDurableObjectStorage {
 	}
 
 	async deleteAlarm(_options?: StorageOptions): Promise<void> {
-		this._beforeWrite()
+		beforeWrite(this.db)
 		this.db
 			.query('DELETE FROM do_alarms WHERE namespace = ? AND id = ?')
 			.run(this.namespace, this.id)
@@ -694,43 +689,55 @@ interface AlarmRun {
 	active: boolean
 }
 
+/** How long to wait after a locked database; `busy_timeout` has already passed by then. */
+const ALARM_LOCK_RETRY_MS = 1000
+
+/**
+ * Deletes the alarm stored for `time`, waiting for a lock and for a transaction that would take the deletion back when it
+ * rolls back. An alarm set meanwhile stays; `wanted` is asked again after every wait.
+ */
+async function deleteFiredAlarm(db: Database, namespace: string, id: string, time: number | null, wanted: () => boolean): Promise<void> {
+	const unlock = await acquireDbTxnLock(db)
+	try {
+		while (wanted()) {
+			try {
+				db.query('DELETE FROM do_alarms WHERE namespace = ? AND id = ? AND alarm_time = ?').run(namespace, id, time)
+				return
+			} catch (e) {
+				if (!isDatabaseLocked(e)) throw e
+			}
+			await Bun.sleep(ALARM_LOCK_RETRY_MS)
+		}
+	} finally {
+		unlock()
+	}
+}
+
 /** A savepoint on the KV and the SQL connection, committed or rolled back together. */
 class StorageSavepoint {
+	private readonly kv: OpenTransaction
 	private readonly sql: OpenTransaction
-	private kv: OpenTransaction | null = null
 
-	/**
-	 * KV of all objects shares one file with the other bindings. With `kvOnFirstWrite` its write lock is not held while
-	 * a `transaction()` that has only read so far awaits something else.
-	 */
-	constructor(
-		private readonly kvDb: Database,
-		sqlDb: Database,
-		kvOnFirstWrite: boolean,
-		readonly alarmVersion: number,
-		readonly alarmRun: AlarmRun | null,
-	) {
-		if (!kvOnFirstWrite) this.openKv()
+	/** With `onFirstWrite` each connection takes its write lock at its first write, for a `transaction()` that may await. */
+	constructor(kvDb: Database, sqlDb: Database, onFirstWrite: boolean, readonly alarmVersion: number, readonly alarmRun: AlarmRun | null) {
+		const open = onFirstWrite ? openTransactionOnFirstWrite : openTransaction
+		this.kv = open(kvDb)
 		try {
-			this.sql = openTransaction(sqlDb)
+			this.sql = open(sqlDb)
 		} catch (e) {
-			this.kv?.rollback()
+			this.kv.rollback()
 			throw e
 		}
-	}
-
-	openKv(): void {
-		this.kv ??= openTransaction(this.kvDb)
 	}
 
 	/** SQL goes first: a deferred foreign key violation fails its commit, and both can still be rolled back. */
 	commit(): void {
 		this.sql.commit()
-		this.kv?.commit()
+		this.kv.commit()
 	}
 
 	rollback(): void {
-		this.kv?.rollback()
+		this.kv.rollback()
 		this.sql.rollback()
 	}
 }
@@ -1102,8 +1109,14 @@ export class DurableObjectBase {
 // --- Alarm scheduling ---
 
 const MAX_ALARM_RETRIES = 6
-/** How long an alarm waits after it met a locked database; `busy_timeout` has already passed by then. */
-const ALARM_LOCK_RETRY_MS = 1000
+/** One run of an alarm handler. */
+interface AlarmAttempt {
+	/** The stored alarm that fired; null when the dashboard triggered the handler without one. */
+	time: number | null
+	/** Set when the alarm is set or deleted during the attempt. */
+	changed: boolean
+}
+
 /** setTimeout overflows to 1 ms above a signed 32-bit delay. */
 const MAX_TIMER_DELAY = 2 ** 31 - 1
 
@@ -1147,8 +1160,8 @@ export class DurableObjectNamespaceImpl {
 	/** The exported class this namespace instantiates. */
 	readonly className: string
 	private alarmTimers = new Map<string, ReturnType<typeof setTimeout>>()
-	/** Running alarm attempts by id; `changedTo` is the alarm that the object set (or null) during the attempt. */
-	private runningAlarms = new Map<string, { changedTo?: number | null }>()
+	/** Running alarm attempts by id. */
+	private runningAlarms = new Map<string, AlarmAttempt>()
 	private _destroyed = false
 	private dataDir: string | undefined
 	private limits: DurableObjectLimits | undefined
@@ -1287,7 +1300,7 @@ export class DurableObjectNamespaceImpl {
 			.all(this.namespaceName) as { id: string; alarm_time: number }[]
 		for (const row of rows) {
 			// Its row stays until the attempt ends, which a reload does not interrupt.
-			if (!this._isAlarmRunning(row.id)) this._scheduleAlarmTimer(row.id, row.alarm_time)
+			if (!this._isAlarmRunning(row.id, row.alarm_time)) this._scheduleAlarmTimer(row.id, row.alarm_time)
 		}
 	}
 
@@ -1309,20 +1322,25 @@ export class DurableObjectNamespaceImpl {
 	/** @internal Fire the alarm handler on a DO instance */
 	private async _fireAlarm(idStr: string, retryCount: number): Promise<void> {
 		let executor: DOExecutor | null
+		const attempt: AlarmAttempt = { time: null, changed: false }
 		try {
+			attempt.time = this._storedAlarm(idStr)
+			this.runningAlarms.set(idStr, attempt)
 			executor = this._getOrCreateExecutor(idStr)
 		} catch (e) {
+			this.runningAlarms.delete(idStr)
 			// Creating the executor writes to the database, and nobody else would fire this alarm again.
 			if (!isDatabaseLocked(e)) throw e
 			this._armAlarmTimer(idStr, retryCount, ALARM_LOCK_RETRY_MS)
 			return
 		}
-		if (!executor) return
+		if (!executor) {
+			this.runningAlarms.delete(idStr)
+			return
+		}
 
 		this._lastActivity.set(idStr, this.clock.now())
 
-		const attempt: { changedTo?: number | null } = {}
-		this.runningAlarms.set(idStr, attempt)
 		try {
 			await startSpan({
 				name: `do.alarm ${this.namespaceName}`,
@@ -1333,16 +1351,16 @@ export class DurableObjectNamespaceImpl {
 					'do.alarm.retryCount': retryCount,
 					...(this._generationId != null ? { 'lopata.generation_id': this._generationId } : {}),
 				},
-			}, () => executor.executeAlarm(retryCount))
+			}, () => executor.executeAlarm(retryCount, attempt.time))
 		} catch (e) {
 			// Teardown rejects the running attempt; a destroyed namespace must not reschedule it or touch the (possibly closed) db.
 			if (this._destroyed) return
 			persistError(e, 'alarm')
-			// An alarm set during the attempt wins over its retry, and so does a deletion unless it was rolled back.
-			if (attempt.changedTo != null) return
-			if (attempt.changedTo === null && !this._hasStoredAlarm(idStr)) return
+			// An alarm set or deleted during the attempt wins over its retry, unless a transaction took that back.
+			const stored = this._storedAlarm(idStr)
+			if (attempt.changed && (stored === null || stored !== attempt.time)) return
 			if (executor.getAbortPolicy?.()?.retryAlarm === false || retryCount >= MAX_ALARM_RETRIES) {
-				this.db.query('DELETE FROM do_alarms WHERE namespace = ? AND id = ?').run(this.namespaceName, idStr)
+				await deleteFiredAlarm(this.db, this.namespaceName, idStr, attempt.time, () => !this._destroyed)
 				return
 			}
 			// Exponential backoff: 1s, 2s, 4s, 8s, 16s, 32s
@@ -1362,6 +1380,7 @@ export class DurableObjectNamespaceImpl {
 	}
 
 	private _armAlarmTimer(idStr: string, retryCount: number, delayMs: number): void {
+		clearTimeout(this.alarmTimers.get(idStr))
 		const timer = setTimeout(() => {
 			this.alarmTimers.delete(idStr)
 			this._fireAlarm(idStr, retryCount)
@@ -1369,19 +1388,21 @@ export class DurableObjectNamespaceImpl {
 		this.alarmTimers.set(idStr, timer)
 	}
 
-	/** Whether the stored alarm of the object is the one being handled right now. */
-	private _isAlarmRunning(idStr: string): boolean {
-		const attempt = this.runningAlarms.get(idStr)
-		return attempt !== undefined && attempt.changedTo == null
+	/** Whether the alarm stored for `time` is being handled right now. */
+	private _isAlarmRunning(idStr: string, time: number): boolean {
+		return this.runningAlarms.get(idStr)?.time === time
 	}
 
-	private _hasStoredAlarm(idStr: string): boolean {
-		return this.db.query('SELECT 1 FROM do_alarms WHERE namespace = ? AND id = ?').get(this.namespaceName, idStr) !== null
+	private _storedAlarm(idStr: string): number | null {
+		const row = this.db
+			.query<{ alarm_time: number }, [string, string]>('SELECT alarm_time FROM do_alarms WHERE namespace = ? AND id = ?')
+			.get(this.namespaceName, idStr)
+		return row ? row.alarm_time : null
 	}
 
-	private _markAlarmChanged(idStr: string, time: number | null): void {
+	private _markAlarmChanged(idStr: string): void {
 		const attempt = this.runningAlarms.get(idStr)
-		if (attempt) attempt.changedTo = time
+		if (attempt) attempt.changed = true
 	}
 
 	/** @internal Get or create a DO executor by id string */
@@ -1420,8 +1441,9 @@ export class DurableObjectNamespaceImpl {
 			// Serialize a respawn behind the prior executor's container teardown
 			// (container DOs only — see `_disposing`).
 			_priorDisposal: this._containerConfig ? this._disposing.get(idStr) : undefined,
+			_runningAlarm: this.runningAlarms.get(idStr)?.time ?? undefined,
 			onAlarmSet: (time) => {
-				this._markAlarmChanged(idStr, time)
+				this._markAlarmChanged(idStr)
 				if (time === null) {
 					const t = this.alarmTimers.get(idStr)
 					if (t) clearTimeout(t)
@@ -1640,7 +1662,7 @@ export class DurableObjectNamespaceImpl {
 			.all(this.namespaceName) as { id: string; alarm_time: number }[]
 		const results: Promise<void>[] = []
 		for (const row of rows) {
-			if (row.alarm_time <= now && !this._isAlarmRunning(row.id)) {
+			if (row.alarm_time <= now && !this._isAlarmRunning(row.id, row.alarm_time)) {
 				// Cancel the existing setTimeout timer
 				const existing = this.alarmTimers.get(row.id)
 				if (existing) clearTimeout(existing)
@@ -1653,7 +1675,7 @@ export class DurableObjectNamespaceImpl {
 
 	/** @internal Cancel a scheduled alarm without firing it */
 	cancelAlarm(idStr: string): void {
-		this._markAlarmChanged(idStr, null)
+		this._markAlarmChanged(idStr)
 		const timer = this.alarmTimers.get(idStr)
 		if (timer) clearTimeout(timer)
 		this.alarmTimers.delete(idStr)

@@ -792,7 +792,7 @@ Short overview of Cloudflare Workers features added in 2026. Each entry lists wh
 
 - ✅ `storage.transactionSync(callback)` — savepoint over the DO's KV and SQL data; nests; a throw rolls back
 - ✅ `storage.transaction(callback)` — savepoint over KV and SQL data; nests; a throw or `txn.rollback()` rolls back
-- ✅ A transaction (also D1 `batch()` and `exec()`) takes the write lock before it reads, so a write from another thread waits instead of failing it with `database is locked`; `storage.transaction()` takes the lock on KV data at its first KV or alarm write
+- ✅ A transaction (also D1 `batch()` and `exec()`) takes the write lock before it reads, so a write from another thread waits instead of failing it with `database is locked`; `storage.transaction()` takes it at its first write, so one that only reads and awaits blocks nobody
 - ✅ Transaction object: get, put, delete, list, getAlarm, setAlarm, deleteAlarm, rollback; deleteAll throws (as in workerd)
 - ✅ Implicit transactions: multiple writes without await are auto-coalesced
 
