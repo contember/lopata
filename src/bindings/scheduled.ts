@@ -23,14 +23,15 @@ interface ParsedCron {
 	dayOfWeek: CronField
 }
 
+/** Cloudflare counts weekdays from 1 = Sunday to 7 = Saturday, unlike crontab. */
 const DAY_NAMES: Record<string, number> = {
-	SUN: 0,
-	MON: 1,
-	TUE: 2,
-	WED: 3,
-	THU: 4,
-	FRI: 5,
-	SAT: 6,
+	SUN: 1,
+	MON: 2,
+	TUE: 3,
+	WED: 4,
+	THU: 5,
+	FRI: 6,
+	SAT: 7,
 }
 
 const MONTH_NAMES: Record<string, number> = {
@@ -52,7 +53,7 @@ const SPECIAL_CRONS: Record<string, string> = {
 	'@daily': '0 0 * * *',
 	'@midnight': '0 0 * * *',
 	'@hourly': '0 * * * *',
-	'@weekly': '0 0 * * 0',
+	'@weekly': '0 0 * * SUN',
 	'@monthly': '0 0 1 * *',
 	'@yearly': '0 0 1 1 *',
 	'@annually': '0 0 1 1 *',
@@ -66,14 +67,22 @@ function resolveToken(token: string, names: Record<string, number> | null): numb
 	return parseInt(token, 10)
 }
 
-/** Get the last day of a given month (1-indexed) */
-function lastDayOfMonth(year: number, month: number): number {
-	return new Date(year, month, 0).getDate()
+function resolveWeekday(token: string): number {
+	const day = resolveToken(token, DAY_NAMES)
+	if (day >= 1 && day <= 7) return day
+	throw new Error(
+		`Invalid day of week "${token}" in a cron expression: Cloudflare counts weekdays from 1 = Sunday to 7 = Saturday and refuses 0. Names such as SUN or MON-FRI avoid the numbering.`,
+	)
 }
 
-/** Get the day-of-week (0=Sun) for a given date */
+/** Get the last day of a given month (1-indexed) */
+function lastDayOfMonth(year: number, month: number): number {
+	return new Date(Date.UTC(year, month, 0)).getUTCDate()
+}
+
+/** Get the day-of-week (1 = Sunday) for a given date */
 function dayOfWeekFor(year: number, month: number, day: number): number {
-	return new Date(year, month - 1, day).getDay()
+	return new Date(Date.UTC(year, month - 1, day)).getUTCDay() + 1
 }
 
 /** Find nearest weekday to the given day in the given month */
@@ -81,8 +90,8 @@ function nearestWeekday(year: number, month: number, day: number): number {
 	const lastDay = lastDayOfMonth(year, month)
 	day = Math.min(day, lastDay)
 	const dow = dayOfWeekFor(year, month, day)
-	if (dow >= 1 && dow <= 5) return day // already weekday
-	if (dow === 6) {
+	if (dow >= 2 && dow <= 6) return day // already weekday
+	if (dow === 7) {
 		// Saturday → Friday or Monday
 		return day > 1 ? day - 1 : day + 2
 	}
@@ -121,20 +130,21 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 
 	// Collect matchers for each comma-separated part
 	const matchers: CronFieldMatcher[] = []
+	const resolve = fieldType === 'dayOfWeek' ? resolveWeekday : (token: string) => resolveToken(token, names)
 
 	for (const part of field.split(',')) {
 		// LW — last weekday of month (day-of-month field only)
 		if (fieldType === 'dayOfMonth' && part.toUpperCase() === 'LW') {
 			matchers.push((_value, date) => {
-				const year = date.getFullYear()
-				const month = date.getMonth() + 1
+				const year = date.getUTCFullYear()
+				const month = date.getUTCMonth() + 1
 				const last = lastDayOfMonth(year, month)
 				const dow = dayOfWeekFor(year, month, last)
 				let lw: number
-				if (dow === 0) lw = last - 2 // Sun → Fri
-				else if (dow === 6) lw = last - 1 // Sat → Fri
+				if (dow === 1) lw = last - 2 // Sun → Fri
+				else if (dow === 7) lw = last - 1 // Sat → Fri
 				else lw = last
-				return date.getDate() === lw
+				return date.getUTCDate() === lw
 			})
 			continue
 		}
@@ -142,7 +152,7 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 		// L in day-of-month — last day of month
 		if (fieldType === 'dayOfMonth' && part.toUpperCase() === 'L') {
 			matchers.push((_value, date) => {
-				return date.getDate() === lastDayOfMonth(date.getFullYear(), date.getMonth() + 1)
+				return date.getUTCDate() === lastDayOfMonth(date.getUTCFullYear(), date.getUTCMonth() + 1)
 			})
 			continue
 		}
@@ -153,45 +163,52 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 			if (wMatch) {
 				const targetDay = parseInt(wMatch[1]!, 10)
 				matchers.push((_value, date) => {
-					return date.getDate() === nearestWeekday(date.getFullYear(), date.getMonth() + 1, targetDay)
+					return date.getUTCDate() === nearestWeekday(date.getUTCFullYear(), date.getUTCMonth() + 1, targetDay)
 				})
 				continue
 			}
 		}
 
-		// # in day-of-week — Nth occurrence (e.g. 2#3 = 3rd Tuesday)
+		// # in day-of-week — Nth occurrence (e.g. 3#3 = 3rd Tuesday)
 		if (fieldType === 'dayOfWeek') {
 			const hashMatch = part.match(/^([a-zA-Z0-9]+)#(\d+)$/)
 			if (hashMatch) {
-				const weekday = resolveToken(hashMatch[1]!, names)
+				const weekday = resolve(hashMatch[1]!)
 				const n = parseInt(hashMatch[2]!, 10)
 				matchers.push((_value, date) => {
-					const nth = nthWeekdayOfMonth(date.getFullYear(), date.getMonth() + 1, weekday, n)
-					return nth !== null && date.getDate() === nth
+					const nth = nthWeekdayOfMonth(date.getUTCFullYear(), date.getUTCMonth() + 1, weekday, n)
+					return nth !== null && date.getUTCDate() === nth
 				})
 				continue
 			}
 		}
 
-		// L in day-of-week — last occurrence of that weekday (e.g. 5L or FRIL)
+		// L in day-of-week — last occurrence of that weekday (e.g. 6L or FRIL)
 		if (fieldType === 'dayOfWeek') {
 			const lMatch = part.match(/^([a-zA-Z0-9]+)L$/i)
 			if (lMatch) {
-				const weekday = resolveToken(lMatch[1]!, names)
+				const weekday = resolve(lMatch[1]!)
 				matchers.push((_value, date) => {
-					const last = lastWeekdayOfMonth(date.getFullYear(), date.getMonth() + 1, weekday)
-					return date.getDate() === last
+					const last = lastWeekdayOfMonth(date.getUTCFullYear(), date.getUTCMonth() + 1, weekday)
+					return date.getUTCDate() === last
 				})
 				continue
 			}
 		}
 
-		// Step: */2 or 1-5/2
-		const stepMatch = part.match(/^(\*|([a-zA-Z0-9]+)-([a-zA-Z0-9]+))\/(\d+)$/)
+		// L alone in day-of-week — Saturday
+		if (fieldType === 'dayOfWeek' && part.toUpperCase() === 'L') {
+			matchers.push((value) => value === DAY_NAMES.SAT)
+			continue
+		}
+
+		// Step: */2, 1-5/2 or 3/2 (from 3 to the end of the field)
+		const stepMatch = part.match(/^(?:\*|([a-zA-Z0-9]+)(?:-([a-zA-Z0-9]+))?)\/(\d+)$/)
 		if (stepMatch) {
-			const step = parseInt(stepMatch[4]!, 10)
-			const start = stepMatch[1] === '*' ? min : resolveToken(stepMatch[2]!, names)
-			const end = stepMatch[1] === '*' ? max : resolveToken(stepMatch[3]!, names)
+			const step = parseInt(stepMatch[3]!, 10)
+			if (step === 0) throw new Error(`Invalid step "${part}" in a cron expression: it must be at least 1`)
+			const start = stepMatch[1] === undefined ? min : resolve(stepMatch[1])
+			const end = stepMatch[2] === undefined ? max : resolve(stepMatch[2])
 			const values: number[] = []
 			for (let i = start; i <= end; i += step) {
 				values.push(i)
@@ -203,8 +220,8 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 		// Range: 1-5
 		const rangeMatch = part.match(/^([a-zA-Z0-9]+)-([a-zA-Z0-9]+)$/)
 		if (rangeMatch) {
-			const start = resolveToken(rangeMatch[1]!, names)
-			const end = resolveToken(rangeMatch[2]!, names)
+			const start = resolve(rangeMatch[1]!)
+			const end = resolve(rangeMatch[2]!)
 			const values: number[] = []
 			for (let i = start; i <= end; i++) {
 				values.push(i)
@@ -214,7 +231,7 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 		}
 
 		// Single value
-		const val = resolveToken(part, names)
+		const val = resolve(part)
 		matchers.push((value) => value === val)
 	}
 
@@ -245,17 +262,18 @@ export function parseCron(expression: string): ParsedCron {
 		hour: parseField(parts[1]!, 0, 23, 'hour'),
 		dayOfMonth: parseField(parts[2]!, 1, 31, 'dayOfMonth'),
 		month: parseField(parts[3]!, 1, 12, 'month', MONTH_NAMES),
-		dayOfWeek: parseField(parts[4]!, 0, 6, 'dayOfWeek', DAY_NAMES),
+		dayOfWeek: parseField(parts[4]!, 1, 7, 'dayOfWeek'),
 	}
 }
 
+/** Cloudflare runs every schedule in UTC, whatever the time zone of this machine. */
 export function cronMatchesDate(cron: ParsedCron, date: Date): boolean {
 	return (
-		cron.minute.match(date.getMinutes(), date)
-		&& cron.hour.match(date.getHours(), date)
-		&& cron.dayOfMonth.match(date.getDate(), date)
-		&& cron.month.match(date.getMonth() + 1, date)
-		&& cron.dayOfWeek.match(date.getDay(), date)
+		cron.minute.match(date.getUTCMinutes(), date)
+		&& cron.hour.match(date.getUTCHours(), date)
+		&& cron.dayOfMonth.match(date.getUTCDate(), date)
+		&& cron.month.match(date.getUTCMonth() + 1, date)
+		&& cron.dayOfWeek.match(date.getUTCDay() + 1, date)
 	)
 }
 

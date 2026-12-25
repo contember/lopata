@@ -1,6 +1,7 @@
 import path from 'node:path'
 import type { BrowserConfig } from './bindings/browser'
 import type { DOExecutorFactory } from './bindings/do-executor'
+import { parseCron } from './bindings/scheduled'
 import { type AssetRouting, parseAssetRouting } from './bindings/static-assets'
 import { resolveCompatibility } from './compatibility'
 import type { WranglerConfig } from './config'
@@ -134,6 +135,9 @@ export class GenerationManager {
 		// bindings still exist) but spawn no worker thread. `Generation` serves such
 		// requests straight from `registry.staticAssets`.
 		if (this.workerPath === null) return this._doReloadAssetsOnly()
+
+		// An invalid schedule fails the load here, before this generation replaces the running one.
+		if (this.cronEnabled) this.config.triggers?.crons?.forEach(parseCron)
 
 		this.executorFactory?.configure?.(this.workerPath, this._configPath, this.config, {
 			artifactsBaseUrl: this.baseUrls?.artifacts,

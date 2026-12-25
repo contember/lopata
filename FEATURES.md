@@ -1229,8 +1229,9 @@ Short overview of Cloudflare Workers features added in 2026. Each entry lists wh
 - ✅ 5 fields: minute, hour, day-of-month, month, day-of-week
 - ✅ Special chars: *, comma, dash, /
 - ✅ Special chars: L, W, # — last day/weekday, nearest weekday, Nth occurrence
-- ✅ All schedules in UTC
-- ✅ Day names: MON-SUN (case-insensitive)
+- ✅ All schedules in UTC, whatever the time zone of the machine
+- ✅ Days of the week: 1 = Sunday to 7 = Saturday, as on Cloudflare (crontab counts from 0); `0` is refused
+- ✅ Day names: SUN-SAT (case-insensitive)
 - ✅ Month names: JAN-DEC (case-insensitive)
 - ✅ Special aliases: @daily, @midnight, @hourly, @weekly, @monthly, @yearly, @annually
 

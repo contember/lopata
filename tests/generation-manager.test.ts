@@ -71,6 +71,13 @@ describe('GenerationManager.reload()', () => {
 		expect(unhandledRejections).toEqual([])
 	})
 
+	test('an invalid schedule fails the reload before a generation becomes active', async () => {
+		const config: WranglerConfig = { name: 'app', main: 'index.ts', triggers: { crons: ['0 0 * * 0'] } }
+		const manager = new GenerationManager(config, '/tmp', { cron: true })
+		await expect(manager.reload()).rejects.toThrow('Cloudflare counts weekdays from 1 = Sunday')
+		expect(manager.active).toBeNull()
+	})
+
 	test('workflow resume waits until every older generation is stopped and its thread has exited', async () => {
 		// Rapid reloads leave several older generations in overlapping grace
 		// windows. Resuming when the FIRST of them finishes would re-execute
