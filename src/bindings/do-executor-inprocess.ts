@@ -19,6 +19,7 @@ export class InProcessExecutor implements DOExecutor {
 
 		this._state = new DurableObjectStateImpl(id, db, namespaceName, dataDir, limits, this.compatibility)
 		if (onAlarmSet) this._state.storage._setAlarmCallback(onAlarmSet)
+		if (config._runningAlarm !== undefined) this._state.storage._setRunningAlarm(config._runningAlarm)
 		void this.abortSignal.promise.catch(() => {})
 		if (!containerConfig) {
 			this._state._setAbortCallback(policy => {
@@ -116,17 +117,19 @@ export class InProcessExecutor implements DOExecutor {
 		})
 	}
 
-	async executeAlarm(retryCount: number): Promise<void> {
+	async executeAlarm(retryCount: number, time: number | null): Promise<void> {
 		return this._invoke(async () => {
 			await this._state._enter()
 			try {
-				const alarmFn = (this._instance as unknown as Record<string, unknown>).alarm
-				if (typeof alarmFn === 'function') {
-					await alarmFn.call(this._instance, {
-						retryCount,
-						isRetry: retryCount > 0,
-					})
-				}
+				await this._state.storage._runAlarm(time, async () => {
+					const alarmFn = (this._instance as unknown as Record<string, unknown>).alarm
+					if (typeof alarmFn === 'function') {
+						await alarmFn.call(this._instance, {
+							retryCount,
+							isRetry: retryCount > 0,
+						})
+					}
+				})
 			} finally {
 				this._state._exit()
 			}

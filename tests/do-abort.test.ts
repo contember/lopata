@@ -143,6 +143,20 @@ test('thread alarm that replaced its alarm before aborting keeps the replacement
 	}
 }, 10000)
 
+test('thread alarm that aborted before its transaction committed a replacement is retried', async () => {
+	const h = threadHarness()
+	try {
+		await h.call('configure', 'replace in transaction')
+		await h.storage.setAlarm(Date.now() + 60_000)
+		await h.namespace.triggerAlarm(h.id.toString())
+		await until(async () => await h.storage.get<boolean>('finished') === true)
+		await until(async () => await h.storage.getAlarm() === null)
+		expect(await h.storage.get<number>('attempts')).toBe(2)
+	} finally {
+		await h.close()
+	}
+}, 10000)
+
 test('thread alarm that deleted its alarm before aborting is not retried', async () => {
 	const h = threadHarness()
 	try {

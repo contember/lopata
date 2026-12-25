@@ -32,6 +32,8 @@ export interface ExecutorConfig {
 	limits?: DurableObjectLimits
 	containerConfig?: ContainerConfig
 	onAlarmSet?: (time: number | null) => void
+	/** @internal The stored alarm that is being handled while this executor is created. */
+	_runningAlarm?: number
 	/** @internal Worker-thread DO executors re-import the user module + config
 	 *  inside their Bun Worker; the factory injects these paths. */
 	_modulePath?: string
@@ -61,8 +63,8 @@ export interface DOExecutor {
 	/** Execute an RPC property get */
 	executeRpcGet(prop: string): Promise<unknown>
 
-	/** Execute the alarm handler */
-	executeAlarm(retryCount: number): Promise<void>
+	/** Execute the handler of the alarm stored for `time` (null when there is none) */
+	executeAlarm(retryCount: number, time: number | null): Promise<void>
 
 	/** Policy of the first `ctx.abort()`, which decides whether an interrupted alarm is retried. */
 	getAbortPolicy?(): DOAbortPolicy | undefined

@@ -216,6 +216,7 @@ export class WorkerExecutor implements DOExecutor {
 							className: config.className,
 							idStr: config.id.toString(),
 							idName: config.id.name,
+							runningAlarm: config._runningAlarm,
 						},
 					})
 					break
@@ -517,8 +518,8 @@ export class WorkerExecutor implements DOExecutor {
 		return result.value
 	}
 
-	async executeAlarm(retryCount: number): Promise<void> {
-		await this._sendCommand({ type: 'alarm', retryCount })
+	async executeAlarm(retryCount: number, time: number | null): Promise<void> {
+		await this._sendCommand({ type: 'alarm', retryCount, time })
 	}
 
 	getAbortPolicy(): DOAbortPolicy | undefined {

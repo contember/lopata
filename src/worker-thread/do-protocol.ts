@@ -60,7 +60,7 @@ export type DOCommand =
 	}
 	| { type: 'rpc-call'; method: string; args: unknown[] }
 	| { type: 'rpc-get'; prop: string }
-	| { type: 'alarm'; retryCount: number }
+	| { type: 'alarm'; retryCount: number; time: number | null }
 	// Stop the DO's Docker container (rm -f + stop timers) before main terminates
 	// the worker thread. terminate() kills the activity/health timers but leaves
 	// the Docker process running; only an explicit cleanup stops it.

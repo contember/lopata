@@ -21,6 +21,9 @@ async function until(check: () => Promise<boolean>) {
 test('real DO bridge cancels scheduled alarms, preserves replacements and survives reopening', async () => {
 	const directory = mkdtempSync(join(tmpdir(), 'lopata-alarm-compatibility-'))
 	let db = new Database(join(directory, 'data.sqlite'))
+	// The Durable Object threads write to this file too; the same settings as getDatabase().
+	db.run('PRAGMA journal_mode=WAL')
+	db.run('PRAGMA busy_timeout=5000')
 	runMigrations(db)
 	const factory = new WorkerExecutorFactory()
 	factory.configure(join(import.meta.dir, 'fixtures/do-alarm-compatibility-worker.ts'), join(directory, 'wrangler.json'), {
@@ -110,6 +113,9 @@ test('real DO bridge cancels scheduled alarms, preserves replacements and surviv
 test('real DO constructor cancels an already-restored alarm timer', async () => {
 	const directory = mkdtempSync(join(tmpdir(), 'lopata-constructor-alarm-'))
 	const db = new Database(join(directory, 'data.sqlite'))
+	// The Durable Object threads write to this file too; the same settings as getDatabase().
+	db.run('PRAGMA journal_mode=WAL')
+	db.run('PRAGMA busy_timeout=5000')
 	runMigrations(db)
 	const factory = new WorkerExecutorFactory()
 	factory.configure(join(import.meta.dir, 'fixtures/do-alarm-compatibility-worker.ts'), join(directory, 'wrangler.json'), {

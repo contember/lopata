@@ -134,7 +134,6 @@ Short overview of Cloudflare Workers features added in 2026. Each entry lists wh
 - `deleteAll()` throws inside a transaction. Objects in the same process can share a SQLite connection, so a call can also throw while another object has a transaction open.
 - `ctx.abort(reason, { retryAlarm })` throws `reason`, rejects pending calls and replaces the instance on the next request. An aborted alarm is retried unless `retryAlarm: false` or the alarm changed during the attempt.
 - Limitation: an in-process object (testing helpers and the main worker under the Vite plugin) keeps running detached from its callers, and a `storage.transaction()` it has open is not rolled back. Container-backed objects do not throw.
-- Limitation: any alarm write during a failed alarm attempt skips the retry, even a `setAlarm()` inside a transaction that was rolled back.
 
 ### WebSockets
 
@@ -786,12 +785,14 @@ Short overview of Cloudflare Workers features added in 2026. Each entry lists wh
 - ✅ `storage.deleteAlarm(options?)` — delete pending alarm
 - ✅ One alarm per DO; times in past trigger immediately
 - ✅ At-least-once delivery; exponential backoff retry (2s initial, max 6 retries)
-- ✅ Alarms persisted to SQLite and restored on startup
+- ✅ Alarms persisted to SQLite and restored on startup; the stored alarm is deleted only after the handler succeeds, so one interrupted by the end of the process runs again. `getAlarm()` returns null while the handler runs, as in workerd
+- ✅ An alarm that meets a locked local database waits and runs once the lock is gone
 
 ### 5.8 Transactions
 
 - ✅ `storage.transactionSync(callback)` — savepoint over the DO's KV and SQL data; nests; a throw rolls back
 - ✅ `storage.transaction(callback)` — savepoint over KV and SQL data; nests; a throw or `txn.rollback()` rolls back
+- ✅ A transaction (also D1 `batch()` and `exec()`) takes the write lock before it reads, so a write from another thread waits instead of failing it with `database is locked`; `storage.transaction()` takes it at its first write, so one that only reads and awaits blocks nobody
 - ✅ Transaction object: get, put, delete, list, getAlarm, setAlarm, deleteAlarm, rollback; deleteAll throws (as in workerd)
 - ✅ Implicit transactions: multiple writes without await are auto-coalesced
 
