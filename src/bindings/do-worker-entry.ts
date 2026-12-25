@@ -365,13 +365,15 @@ async function initWorker(workerConfig: WorkerConfig) {
 			case 'alarm': {
 				await state._enter()
 				try {
-					const alarmFn = (instance as any).alarm
-					if (typeof alarmFn === 'function') {
-						await alarmFn.call(instance, {
-							retryCount: cmd.retryCount,
-							isRetry: cmd.retryCount > 0,
-						})
-					}
+					await state.storage._runAlarm(async () => {
+						const alarmFn = (instance as any).alarm
+						if (typeof alarmFn === 'function') {
+							await alarmFn.call(instance, {
+								retryCount: cmd.retryCount,
+								isRetry: cmd.retryCount > 0,
+							})
+						}
+					})
 					return { result: { type: 'alarm' } }
 				} finally {
 					state._exit()

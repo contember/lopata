@@ -1,4 +1,5 @@
 import type { Database } from 'bun:sqlite'
+import { runInTransaction } from './sqlite-transaction'
 
 /** Opening quote → closing quote. SQLite accepts all four for literals/identifiers. */
 const QUOTES: Record<string, string> = { "'": "'", '"': '"', '`': '`', '[': ']' }
@@ -163,7 +164,7 @@ export function runStatements<T>(
 		const pragmas = statements.slice(0, firstWrite).filter(s => FOREIGN_KEYS_PRAGMA.test(stripLeadingComments(s)))
 		for (const pragma of pragmas) runLeadingStatement(db, pragma)
 	}
-	return inSavepoint(db, () => {
+	return runInTransaction(db, () => {
 		for (const leadingSql of statements) runLeadingStatement(db, leadingSql)
 		return runLast(lastSql, true)
 	})
@@ -176,23 +177,5 @@ function runLeadingStatement(db: Database, sql: string): void {
 		stmt.run()
 	} finally {
 		stmt.finalize()
-	}
-}
-
-/** Runs `fn` all or nothing. Savepoints nest, so this works inside an open transaction or another savepoint. */
-export function inSavepoint<T>(db: Database, fn: () => T): T {
-	db.run('SAVEPOINT lopata_statements')
-	try {
-		const result = fn()
-		db.run('RELEASE lopata_statements')
-		return result
-	} catch (e) {
-		try {
-			db.run('ROLLBACK TO lopata_statements')
-			db.run('RELEASE lopata_statements')
-		} catch {
-			// ON CONFLICT ROLLBACK and similar failures already unwound the whole transaction, savepoint included.
-		}
-		throw e
 	}
 }

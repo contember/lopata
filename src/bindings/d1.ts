@@ -1,7 +1,8 @@
 import { Database, type SQLQueryBindings } from 'bun:sqlite'
 import { existsSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { inSavepoint, runStatements, splitStatements } from './sql-split'
+import { runStatements, splitStatements } from './sql-split'
+import { openTransaction, runInTransaction } from './sqlite-transaction'
 
 interface D1Meta {
 	duration: number
@@ -77,7 +78,7 @@ function connectionState(db: Database): ConnectionState {
  * and `PRAGMA defer_foreign_keys` ends with the query; outside a transaction both would change the connection for good.
  */
 function executeQuery(db: Database, sql: string, params: D1Value[]): QueryOutput {
-	return /\bpragma\b/i.test(sql) ? inSavepoint(db, () => runQuery(db, sql, params)) : runQuery(db, sql, params)
+	return /\bpragma\b/i.test(sql) ? runInTransaction(db, () => runQuery(db, sql, params)) : runQuery(db, sql, params)
 }
 
 /** Runs every statement of `sql` (workerd SqliteDatabase::prepareSql, MULTI mode), returning the rows of the last one. */
@@ -160,7 +161,7 @@ async function runBatchSerially<T>(db: Database, statements: LocalD1PreparedStat
 	const unlock = await acquireDbLock(db)
 	try {
 		const results: D1Result<T>[] = []
-		db.run('BEGIN')
+		const transaction = openTransaction(db)
 		try {
 			for (const stmt of statements) {
 				// Awaits because the tracing proxy makes `allUnlocked` async; safe only because this
@@ -168,19 +169,12 @@ async function runBatchSerially<T>(db: Database, statements: LocalD1PreparedStat
 				results.push(await stmt.allUnlocked<T>())
 			}
 			try {
-				db.run('COMMIT')
+				transaction.commit()
 			} catch (e) {
 				throw d1Error(e)
 			}
 		} catch (e) {
-			try {
-				db.run('ROLLBACK')
-			} catch {
-				// SQLite auto-rolls-back on some failures (ON CONFLICT ROLLBACK, SQLITE_FULL,
-				// SQLITE_IOERR, SQLITE_BUSY), leaving nothing to unwind. Swallowing that keeps the
-				// original error — the one the developer needs to see — from being replaced by
-				// `cannot rollback - no transaction is active`.
-			}
+			transaction.rollback()
 			throw e
 		}
 		return results
@@ -213,7 +207,7 @@ export class LocalD1Database {
 			const lines = sql.trim().split('\n')
 			let failing = ''
 			try {
-				return inSavepoint(this.db, () => {
+				return runInTransaction(this.db, () => {
 					let count = 0
 					let duration = 0
 					for (const [index, line] of lines.entries()) {

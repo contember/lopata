@@ -120,13 +120,15 @@ export class InProcessExecutor implements DOExecutor {
 		return this._invoke(async () => {
 			await this._state._enter()
 			try {
-				const alarmFn = (this._instance as unknown as Record<string, unknown>).alarm
-				if (typeof alarmFn === 'function') {
-					await alarmFn.call(this._instance, {
-						retryCount,
-						isRetry: retryCount > 0,
-					})
-				}
+				await this._state.storage._runAlarm(async () => {
+					const alarmFn = (this._instance as unknown as Record<string, unknown>).alarm
+					if (typeof alarmFn === 'function') {
+						await alarmFn.call(this._instance, {
+							retryCount,
+							isRetry: retryCount > 0,
+						})
+					}
+				})
 			} finally {
 				this._state._exit()
 			}
