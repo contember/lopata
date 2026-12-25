@@ -168,7 +168,7 @@ export class SqlStorage {
 				// workerd accepts several semicolon-separated statements and returns the cursor of the last one.
 				// On Cloudflare the implicit transaction around the event rolls back a failed exec(); runStatements'
 				// savepoint gives the same all-or-nothing outcome here.
-				return runStatements(db, query, lastSql => this._execOne(db, lastSql, bindings))
+				return runStatements(db, query, lastSql => this._execOne(db, lastSql, bindings), 'applies')
 			},
 		)
 	}

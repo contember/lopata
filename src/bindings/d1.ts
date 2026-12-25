@@ -211,22 +211,26 @@ export class LocalD1Database {
 			// Cloudflare sends each line as its own query, all in one request that runs as one transaction
 			// (workerd d1-api.ts exec(), Miniflare's transactionSync), so a statement cannot span lines.
 			const lines = sql.trim().split('\n')
-			return inSavepoint(this.db, () => {
-				let count = 0
-				let duration = 0
-				for (const [index, line] of lines.entries()) {
-					// Blank and comment-only lines are skipped, as Miniflare does.
-					if (splitStatements(line).length === 0) continue
-					try {
+			let failing = ''
+			try {
+				return inSavepoint(this.db, () => {
+					let count = 0
+					let duration = 0
+					for (const [index, line] of lines.entries()) {
+						// Blank and comment-only lines are skipped, as Miniflare does.
+						if (splitStatements(line).length === 0) continue
+						failing = `Error in line ${index + 1}: ${line}: `
 						duration += executeQuery(this.db, line, []).meta.duration
-					} catch (e) {
-						const reason = `Error in line ${index + 1}: ${line}: ${e instanceof Error ? e.message : String(e)}`
-						throw new Error(`D1_EXEC_ERROR: ${reason}`, { cause: new Error(reason) })
+						count++
 					}
-					count++
-				}
-				return { count, duration }
-			})
+					// A deferred foreign key violation fails the commit, which belongs to no line.
+					failing = ''
+					return { count, duration }
+				})
+			} catch (e) {
+				const reason = `${failing}${e instanceof Error ? e.message : String(e)}`
+				throw new Error(`D1_EXEC_ERROR: ${reason}`, { cause: new Error(reason) })
+			}
 		} finally {
 			unlock()
 		}

@@ -132,29 +132,44 @@ export function mayHaveMultipleStatements(sql: string): boolean {
 
 const MULTI_STATEMENT_PARAMS_ERROR = 'When executing multiple SQL statements in a single call, only the last statement can have parameters.'
 
+const FOREIGN_KEYS_PRAGMA = /^PRAGMA\s+foreign_keys\b/i
+
 /**
  * Runs every statement in `sql`, all or nothing, and returns what `runLast` makes of the last one, as workerd's
  * D1 and DO SQL do. bun:sqlite compiles only the first statement and silently drops the rest, so the leading
  * ones run here without parameters, each compiled after the previous one ran (it may depend on its DDL).
  * `ranLeading` tells `runLast` whether any statement ran before it.
+ *
+ * `PRAGMA foreign_keys` does nothing in a transaction. With `foreignKeysPragma: 'applies'` the ones that open `sql` run
+ * before it starts, as in a Durable Object, where workerd opens the transaction only at the first write.
  */
-export function runStatements<T>(db: Database, sql: string, runLast: (lastSql: string, ranLeading: boolean) => T): T {
+export function runStatements<T>(
+	db: Database,
+	sql: string,
+	runLast: (lastSql: string, ranLeading: boolean) => T,
+	foreignKeysPragma: 'applies' | 'ignored' = 'ignored',
+): T {
 	const statements = mayHaveMultipleStatements(sql) ? splitStatements(sql) : []
 	const lastSql = statements.pop() ?? sql
 	if (statements.length === 0) return runLast(lastSql, false)
 
+	const rest = foreignKeysPragma === 'applies' ? statements.findIndex(s => !FOREIGN_KEYS_PRAGMA.test(stripLeadingComments(s))) : 0
+	const beforeTransaction = rest === -1 ? statements.length : rest
+	for (const pragma of statements.slice(0, beforeTransaction)) runLeadingStatement(db, pragma)
 	return inSavepoint(db, () => {
-		for (const leadingSql of statements) {
-			const stmt = db.prepare(leadingSql)
-			try {
-				if (stmt.paramsCount > 0) throw new Error(MULTI_STATEMENT_PARAMS_ERROR)
-				stmt.run()
-			} finally {
-				stmt.finalize()
-			}
-		}
+		for (const leadingSql of statements.slice(beforeTransaction)) runLeadingStatement(db, leadingSql)
 		return runLast(lastSql, true)
 	})
+}
+
+function runLeadingStatement(db: Database, sql: string): void {
+	const stmt = db.prepare(sql)
+	try {
+		if (stmt.paramsCount > 0) throw new Error(MULTI_STATEMENT_PARAMS_ERROR)
+		stmt.run()
+	} finally {
+		stmt.finalize()
+	}
 }
 
 /** Runs `fn` all or nothing. Savepoints nest, so this works inside an open transaction or another savepoint. */

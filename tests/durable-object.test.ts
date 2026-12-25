@@ -475,6 +475,24 @@ describe('SqlStorage.exec', () => {
 		expect(sql.exec('SELECT id FROM messages').toArray()).toEqual([])
 	})
 
+	test('PRAGMA foreign_keys = OFF at the start of one exec() lets it rebuild a parent table without the cascade', () => {
+		sql.exec(`
+			CREATE TABLE rooms (id INTEGER PRIMARY KEY);
+			CREATE TABLE messages (id INTEGER PRIMARY KEY, room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE);
+			INSERT INTO rooms VALUES (1);
+			INSERT INTO messages VALUES (10, 1);
+		`)
+		sql.exec(`
+			-- rebuild
+			PRAGMA foreign_keys = OFF;
+			CREATE TABLE rooms_new (id INTEGER PRIMARY KEY, name TEXT);
+			INSERT INTO rooms_new (id) SELECT id FROM rooms;
+			DROP TABLE rooms;
+			ALTER TABLE rooms_new RENAME TO rooms;
+		`)
+		expect(sql.exec('SELECT id FROM messages').toArray()).toEqual([{ id: 10 }])
+	})
+
 	test('SELECT returns rows', () => {
 		sql.exec('INSERT INTO t (name) VALUES (?)', 'alice')
 		const cursor = sql.exec('SELECT * FROM t')

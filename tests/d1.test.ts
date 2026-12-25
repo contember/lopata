@@ -608,10 +608,18 @@ describe('foreign keys', () => {
 			.rejects.toThrow('FOREIGN KEY constraint failed')
 	})
 
+	test('exec() reports a violation found at its commit as D1_EXEC_ERROR and writes nothing', async () => {
+		await d1.prepare(SCHEMA).run()
+		await expect(d1.exec('PRAGMA defer_foreign_keys = ON\nINSERT INTO books VALUES (30, 3)'))
+			.rejects.toThrow('D1_EXEC_ERROR: FOREIGN KEY constraint failed')
+		expect((await d1.prepare('SELECT id FROM books').all()).results).toEqual([])
+	})
+
 	test('the dashboard console enforces them too', () => {
 		const db = new Database(':memory:')
 		runConsoleQuery(db, SCHEMA)
 		expect(() => runConsoleQuery(db, 'INSERT INTO books VALUES (30, 3)')).toThrow('FOREIGN KEY constraint failed')
+		expect(() => runConsoleQuery(db, 'PRAGMA foreign_keys = OFF; INSERT INTO books VALUES (30, 3)')).toThrow('FOREIGN KEY constraint failed')
 	})
 
 	describe('in migrations', () => {
