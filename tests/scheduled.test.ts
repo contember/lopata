@@ -13,10 +13,10 @@ describe('parseCron', () => {
 
 	test('parses specific values', () => {
 		const cron = parseCron('5 14 1 6 3')
-		// June 1 2025 is a Sunday (day 0), not Wednesday (day 3)
+		// June 1 2025 is a Sunday (day 1), not Tuesday (day 3)
 		expect(cronMatchesDate(cron, new Date(Date.UTC(2025, 5, 1, 14, 5)))).toBe(false)
-		// June 4 2025 is a Wednesday
-		expect(cronMatchesDate(cron, new Date(Date.UTC(2025, 5, 4, 14, 5)))).toBe(false) // day is 4, not 1
+		// June 3 2025 is a Tuesday
+		expect(cronMatchesDate(cron, new Date(Date.UTC(2025, 5, 3, 14, 5)))).toBe(false) // day is 3, not 1
 	})
 
 	test('parses ranges', () => {
@@ -53,6 +53,13 @@ describe('parseCron', () => {
 		expect(cronMatchesDate(cron, new Date(Date.UTC(2025, 0, 1, 0, 7)))).toBe(true)
 		expect(cronMatchesDate(cron, new Date(Date.UTC(2025, 0, 1, 0, 10)))).toBe(true)
 		expect(cronMatchesDate(cron, new Date(Date.UTC(2025, 0, 1, 0, 2)))).toBe(false)
+	})
+
+	test('parses step values from a start to the end of the field', () => {
+		const cron = parseCron('5/20 * * * *')
+		const minutes = Array.from({ length: 60 }, (_, minute) => minute)
+		expect(minutes.filter(minute => cronMatchesDate(cron, new Date(Date.UTC(2025, 0, 1, 0, minute))))).toEqual([5, 25, 45])
+		expect(() => parseCron('5/0 * * * *')).toThrow('Invalid step "5/0"')
 	})
 
 	test('throws on invalid expression (wrong number of fields)', () => {
@@ -311,6 +318,9 @@ describe('Cloudflare weekdays and time zone', () => {
 		expect(daysOf('2-6')).toEqual([1, 2, 3, 4, 5])
 		expect(daysOf('1,7')).toEqual([0, 6])
 		expect(daysOf('*/2')).toEqual([0, 2, 4, 6])
+		expect(daysOf('3/2')).toEqual([2, 4, 6])
+		expect(daysOf('MON/2')).toEqual([1, 3, 5])
+		expect(daysOf('L')).toEqual([6])
 		expect(daysOf('SUN')).toEqual([0])
 		expect(daysOf('MON-FRI')).toEqual([1, 2, 3, 4, 5])
 	})

@@ -196,12 +196,19 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 			}
 		}
 
-		// Step: */2 or 1-5/2
-		const stepMatch = part.match(/^(\*|([a-zA-Z0-9]+)-([a-zA-Z0-9]+))\/(\d+)$/)
+		// L alone in day-of-week — Saturday
+		if (fieldType === 'dayOfWeek' && part.toUpperCase() === 'L') {
+			matchers.push((value) => value === DAY_NAMES.SAT)
+			continue
+		}
+
+		// Step: */2, 1-5/2 or 3/2 (from 3 to the end of the field)
+		const stepMatch = part.match(/^(?:\*|([a-zA-Z0-9]+)(?:-([a-zA-Z0-9]+))?)\/(\d+)$/)
 		if (stepMatch) {
-			const step = parseInt(stepMatch[4]!, 10)
-			const start = stepMatch[1] === '*' ? min : resolve(stepMatch[2]!)
-			const end = stepMatch[1] === '*' ? max : resolve(stepMatch[3]!)
+			const step = parseInt(stepMatch[3]!, 10)
+			if (step === 0) throw new Error(`Invalid step "${part}" in a cron expression: it must be at least 1`)
+			const start = stepMatch[1] === undefined ? min : resolve(stepMatch[1])
+			const end = stepMatch[2] === undefined ? max : resolve(stepMatch[2])
 			const values: number[] = []
 			for (let i = start; i <= end; i += step) {
 				values.push(i)
