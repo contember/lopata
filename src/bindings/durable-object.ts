@@ -593,7 +593,7 @@ export class SqliteDurableObjectStorage {
 
 	/** workerd keeps KV, SQL and the alarm in one database; here they live in two, so a savepoint spans both. */
 	private _openSavepoint(onFirstWrite = false): StorageSavepoint {
-		return new StorageSavepoint(this.db, this.sql._getDb(), onFirstWrite, this._alarmVersion)
+		return new StorageSavepoint(this.db, this.sql._getDb(), onFirstWrite, this._alarmVersion, this._alarmRun, this._currentRun)
 	}
 
 	private _rollback(savepoint: StorageSavepoint): void {
@@ -601,7 +601,8 @@ export class SqliteDurableObjectStorage {
 		// The alarm scheduler was told about the rolled-back setAlarm()/deleteAlarm() — resync it.
 		if (savepoint.alarmVersion !== this._alarmVersion) {
 			this._alarmVersion++
-			this._alarmRun = this._currentRun
+			// A run that began after the savepoint handles the alarm that the rollback brings back.
+			this._alarmRun = this._currentRun === savepoint.currentRun ? savepoint.alarmRun : this._currentRun
 			this._onAlarmSet?.(this._readAlarm())
 		}
 	}
@@ -723,7 +724,14 @@ class StorageSavepoint {
 	private readonly sql: OpenTransaction
 
 	/** With `onFirstWrite` each connection takes its write lock at its first write, for a `transaction()` that may await. */
-	constructor(kvDb: Database, sqlDb: Database, onFirstWrite: boolean, readonly alarmVersion: number) {
+	constructor(
+		kvDb: Database,
+		sqlDb: Database,
+		onFirstWrite: boolean,
+		readonly alarmVersion: number,
+		readonly alarmRun: AlarmRun | null,
+		readonly currentRun: AlarmRun | null,
+	) {
 		const open = onFirstWrite ? openTransactionOnFirstWrite : openTransaction
 		this.kv = open(kvDb)
 		try {

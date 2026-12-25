@@ -276,6 +276,21 @@ describe('alarms', () => {
 		expect(await object.storedAlarm()).toBeNull()
 	})
 
+	test('an alarm set for the very time of the handled one survives a rolled-back alarm write', async () => {
+		const due = Date.now() + 10
+		let runs = 0
+		const object = openObject(async storage => {
+			if (++runs > 1) return
+			await storage.setAlarm(due)
+			await storage.transaction(async txn => {
+				await txn.deleteAlarm()
+				txn.rollback()
+			})
+		})
+		await object.schedule(due)
+		await until(() => runs === 2)
+	})
+
 	test('a handled alarm does not come back when an unrelated open transaction rolls back', async () => {
 		let runs = 0
 		const release = Promise.withResolvers<void>()
