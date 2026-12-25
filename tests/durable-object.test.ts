@@ -475,22 +475,36 @@ describe('SqlStorage.exec', () => {
 		expect(sql.exec('SELECT id FROM messages').toArray()).toEqual([])
 	})
 
-	test('PRAGMA foreign_keys = OFF at the start of one exec() lets it rebuild a parent table without the cascade', () => {
-		sql.exec(`
-			CREATE TABLE rooms (id INTEGER PRIMARY KEY);
-			CREATE TABLE messages (id INTEGER PRIMARY KEY, room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE);
-			INSERT INTO rooms VALUES (1);
-			INSERT INTO messages VALUES (10, 1);
-		`)
-		sql.exec(`
-			-- rebuild
-			PRAGMA foreign_keys = OFF;
-			CREATE TABLE rooms_new (id INTEGER PRIMARY KEY, name TEXT);
-			INSERT INTO rooms_new (id) SELECT id FROM rooms;
-			DROP TABLE rooms;
-			ALTER TABLE rooms_new RENAME TO rooms;
-		`)
-		expect(sql.exec('SELECT id FROM messages').toArray()).toEqual([{ id: 10 }])
+	test.each([
+		'PRAGMA foreign_keys = OFF',
+		'-- rebuild\nPRAGMA "foreign_keys" = OFF',
+		'PRAGMA defer_foreign_keys = ON; SELECT 1; PRAGMA foreign_keys = OFF',
+	])(
+		'%s before the first write of one exec() lets it rebuild a parent table without the cascade',
+		(pragma) => {
+			sql.exec(`
+				CREATE TABLE rooms (id INTEGER PRIMARY KEY);
+				CREATE TABLE messages (id INTEGER PRIMARY KEY, room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE);
+				INSERT INTO rooms VALUES (1);
+				INSERT INTO messages VALUES (10, 1);
+			`)
+			sql.exec(`
+				${pragma};
+				CREATE TABLE rooms_new (id INTEGER PRIMARY KEY, name TEXT);
+				INSERT INTO rooms_new (id) SELECT id FROM rooms;
+				DROP TABLE rooms;
+				ALTER TABLE rooms_new RENAME TO rooms;
+			`)
+			expect(sql.exec('SELECT id FROM messages').toArray()).toEqual([{ id: 10 }])
+		},
+	)
+
+	test('PRAGMA foreign_keys applies as the last statement of an exec() without a write', () => {
+		const enforced = () => sql.exec('PRAGMA foreign_keys').one().foreign_keys
+		sql.exec('SELECT 1; PRAGMA foreign_keys = OFF')
+		expect(enforced()).toBe(0)
+		sql.exec('PRAGMA foreign_keys = OFF; PRAGMA foreign_keys = ON')
+		expect(enforced()).toBe(1)
 	})
 
 	test('SELECT returns rows', () => {

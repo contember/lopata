@@ -132,7 +132,8 @@ export function mayHaveMultipleStatements(sql: string): boolean {
 
 const MULTI_STATEMENT_PARAMS_ERROR = 'When executing multiple SQL statements in a single call, only the last statement can have parameters.'
 
-const FOREIGN_KEYS_PRAGMA = /^PRAGMA\s+foreign_keys\b/i
+const FOREIGN_KEYS_PRAGMA = /^PRAGMA\s+["'`[]?foreign_keys\b/i
+const READ_STATEMENT = /^(?:PRAGMA|SELECT)\b/i
 
 /**
  * Runs every statement in `sql`, all or nothing, and returns what `runLast` makes of the last one, as workerd's
@@ -140,8 +141,8 @@ const FOREIGN_KEYS_PRAGMA = /^PRAGMA\s+foreign_keys\b/i
  * ones run here without parameters, each compiled after the previous one ran (it may depend on its DDL).
  * `ranLeading` tells `runLast` whether any statement ran before it.
  *
- * `PRAGMA foreign_keys` does nothing in a transaction. With `foreignKeysPragma: 'applies'` the ones that open `sql` run
- * before it starts, as in a Durable Object, where workerd opens the transaction only at the first write.
+ * `PRAGMA foreign_keys` does nothing in a transaction. With `foreignKeysPragma: 'applies'` those ahead of the first
+ * write run before it starts, as in a Durable Object, where workerd opens the transaction only at the first write.
  */
 export function runStatements<T>(
 	db: Database,
@@ -153,11 +154,17 @@ export function runStatements<T>(
 	const lastSql = statements.pop() ?? sql
 	if (statements.length === 0) return runLast(lastSql, false)
 
-	const rest = foreignKeysPragma === 'applies' ? statements.findIndex(s => !FOREIGN_KEYS_PRAGMA.test(stripLeadingComments(s))) : 0
-	const beforeTransaction = rest === -1 ? statements.length : rest
-	for (const pragma of statements.slice(0, beforeTransaction)) runLeadingStatement(db, pragma)
+	if (foreignKeysPragma === 'applies') {
+		const firstWrite = [...statements, lastSql].findIndex(s => !READ_STATEMENT.test(stripLeadingComments(s)))
+		if (firstWrite === -1) {
+			for (const leadingSql of statements) runLeadingStatement(db, leadingSql)
+			return runLast(lastSql, true)
+		}
+		const pragmas = statements.slice(0, firstWrite).filter(s => FOREIGN_KEYS_PRAGMA.test(stripLeadingComments(s)))
+		for (const pragma of pragmas) runLeadingStatement(db, pragma)
+	}
 	return inSavepoint(db, () => {
-		for (const leadingSql of statements.slice(beforeTransaction)) runLeadingStatement(db, leadingSql)
+		for (const leadingSql of statements) runLeadingStatement(db, leadingSql)
 		return runLast(lastSql, true)
 	})
 }
