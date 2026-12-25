@@ -1390,3 +1390,12 @@ Short overview of Cloudflare Workers features added in 2026. Each entry lists wh
 
 - ❌ Variables per Worker: 64 (free), 128 (paid) — not enforced
 - ❌ Variable value size: 5 KB — not enforced
+
+---
+
+## 14. Dashboard API
+
+Not a Cloudflare feature: the local API behind `/__dashboard`, with no authentication.
+
+- ✅ `/__api` and its trace WebSocket answer only on `localhost`, `*.localhost`, IP addresses and configured hosts, and to a browser only for pages of the same origin; anything else gets `403`
+- ✅ `--host` warns that the API is reachable from the network

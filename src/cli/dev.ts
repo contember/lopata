@@ -16,7 +16,9 @@ process.on('uncaughtException', (err) => {
 import '../plugin'
 import path from 'node:path'
 import {
+	checkApiAccess,
 	handleApiRequest,
+	setAcceptedHosts,
 	setDashboardConfig,
 	setGenerationManager,
 	setHostRoutes,
@@ -24,6 +26,7 @@ import {
 	setRouteDispatcher,
 	setWorkerRegistry,
 } from '../api'
+import { warnIfReachable } from '../api/access'
 import { handleArtifactsGitRequest } from '../bindings/artifacts-git-http'
 import { reapOrphanContainers } from '../bindings/container-cleanup'
 import { moveAuxiliaryDurableObjectData } from '../bindings/do-storage-key'
@@ -365,6 +368,7 @@ export async function run(ctx: CliContext, args: string[]) {
 	// Start server — one Bun.serve(), delegates to active generation
 	const port = earlyPort
 	const hostname = earlyHost
+	setAcceptedHosts([hostname])
 
 	const server = Bun.serve({
 		port,
@@ -376,6 +380,8 @@ export async function run(ctx: CliContext, args: string[]) {
 
 			// Trace WebSocket stream (must be before API/dashboard catch-all for server.upgrade)
 			if (url.pathname === '/__api/traces/ws') {
+				const refused = checkApiAccess(request.headers)
+				if (refused) return refused
 				const upgraded = server.upgrade(request, { data: { type: 'trace-stream', _url: request.url } as any })
 				if (!upgraded) return new Response('WebSocket upgrade failed', { status: 500 })
 				return undefined as unknown as Response
@@ -613,12 +619,7 @@ export async function run(ctx: CliContext, args: string[]) {
 	console.log(`[lopata] Server running at http://${hostname}:${port}`)
 	console.log(`[lopata] Dashboard: http://${hostname}:${port}/__dashboard`)
 
-	if (hostname === '0.0.0.0') {
-		console.warn(
-			`[lopata] WARNING: S3 endpoint at /__s3/<bucket> is UNAUTHENTICATED and reachable from the network.`,
-		)
-		console.warn('[lopata]          Anyone on your LAN can read and write local R2 buckets.')
-	}
+	warnIfReachable(hostname)
 
 	// Graceful shutdown
 	const shutdown = () => {

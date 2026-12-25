@@ -2,6 +2,7 @@ import { randomUUIDv7 } from 'bun'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, resolve } from 'node:path'
 import type { Plugin, ViteDevServer } from 'vite'
+import { warnIfReachable } from '../api/access.ts'
 import type { BrowserConfig } from '../bindings/browser.ts'
 import { createScheduledController } from '../bindings/scheduled.ts'
 import { type CFWebSocket, copyWebSocketBytes } from '../bindings/websocket-pair.ts'
@@ -70,6 +71,7 @@ export function devServerPlugin(options: DevServerPluginOptions): Plugin {
 	let renderErrorPage: Function
 	let handleDashboardRequest: Function
 	let handleApiRequest: Function
+	let checkApiAccess: typeof import('../api/index.ts').checkApiAccess
 	let getTraceStore: Function
 	let handleS3ProxyRequest: typeof import('../s3/proxy.ts').handleS3ProxyRequest
 	let matchS3Path: typeof import('../s3/proxy.ts').matchS3Path
@@ -444,6 +446,7 @@ export function devServerPlugin(options: DevServerPluginOptions): Plugin {
 			renderErrorPage = errorPageMod.renderErrorPage
 			handleDashboardRequest = dashboardMod.handleDashboardRequest
 			handleApiRequest = apiMod.handleApiRequest
+			checkApiAccess = apiMod.checkApiAccess
 			getTraceStore = traceMod.getTraceStore
 			handleS3ProxyRequest = s3Mod.handleS3ProxyRequest
 			matchS3Path = s3Mod.matchS3Path
@@ -510,6 +513,9 @@ export function devServerPlugin(options: DevServerPluginOptions): Plugin {
 
 			// 3. Set up API context
 			apiMod.setDashboardConfig(config)
+			const { allowedHosts, host } = server.config.server
+			apiMod.setAcceptedHosts(allowedHosts === true || [...options.hosts ?? [], ...(allowedHosts ?? []).flatMap(viteHostPatterns)])
+			if (host) warnIfReachable(host === true ? '0.0.0.0' : host)
 
 			// 3b. Create generation tracking adapter for dashboard
 			const mainAdapter: import('../route-matcher.ts').RoutableManager & Record<string, unknown> = {
@@ -908,6 +914,10 @@ export function devServerPlugin(options: DevServerPluginOptions): Plugin {
 				if (wsProtocol === 'vite-hmr' || wsProtocol === 'vite-ping') return
 
 				if (url.startsWith('/__api/traces/ws')) {
+					if (checkApiAccess(nodeHeaders(req))) {
+						socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+						return
+					}
 					traceWss.handleUpgrade(req, socket, head, (ws: any) => {
 						handleTraceWebSocket(ws, req)
 					})
@@ -1248,11 +1258,12 @@ function matchGlob(text: string, pattern: string): boolean {
 	return new RegExp(`^${regex}`).test(text)
 }
 
-function nodeReqToRequest(req: IncomingMessage): Request {
-	const protocol = 'http'
-	const host = req.headers.host ?? 'localhost'
-	const url = `${protocol}://${host}${req.url}`
+/** Vite's `.example.com` in `server.allowedHosts` stands for the domain and all its subdomains. */
+function viteHostPatterns(host: string): string[] {
+	return host.startsWith('.') ? [host.slice(1), `*${host}`] : [host]
+}
 
+function nodeHeaders(req: IncomingMessage): Headers {
 	const headers = new Headers()
 	for (const [key, value] of Object.entries(req.headers)) {
 		if (value === undefined) continue
@@ -1262,6 +1273,14 @@ function nodeReqToRequest(req: IncomingMessage): Request {
 			headers.set(key, value)
 		}
 	}
+	return headers
+}
+
+function nodeReqToRequest(req: IncomingMessage): Request {
+	const protocol = 'http'
+	const host = req.headers.host ?? 'localhost'
+	const url = `${protocol}://${host}${req.url}`
+	const headers = nodeHeaders(req)
 
 	const method = req.method ?? 'GET'
 	const hasBody = method !== 'GET' && method !== 'HEAD'
