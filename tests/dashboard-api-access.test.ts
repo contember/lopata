@@ -61,6 +61,7 @@ function accessCases(port: number, configuredHost: string) {
 		['a page on another port of a TLS proxy', { Host: 'app.localhost:443', Origin: 'https://app.localhost:8443' }],
 		['a page on another local port', { Origin: 'http://localhost:3000' }],
 		['an opaque origin', { Origin: 'null' }],
+		['an origin without a host', { Host: 'localhost', Origin: 'file://' }],
 		['a cross-site request without an Origin', { 'Sec-Fetch-Site': 'cross-site' }],
 		['an unknown host', { Host: `example.com:${port}` }],
 		['an unknown host with a matching Origin', { Host: `example.com:${port}`, Origin: `http://example.com:${port}` }],

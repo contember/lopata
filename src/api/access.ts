@@ -37,7 +37,8 @@ export function refuseApiRequest(headers: Headers, accepted: AcceptedHosts): Res
 /** Only hosts are compared, `host` read with the protocol of the page: behind a TLS proxy the page is on https and this server on http. */
 function isHostOf(origin: string, host: string): boolean {
 	const page = parseUrl(origin)
-	return page !== null && parseUrl(`${page.protocol}//${host}`)?.host === page.host
+	// Without a host of its own, as in `file://`, a page belongs to none.
+	return page !== null && page.host !== '' && parseUrl(`${page.protocol}//${host}`)?.host === page.host
 }
 
 function refusal(error: string): Response {
