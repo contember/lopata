@@ -593,7 +593,7 @@ export class SqliteDurableObjectStorage {
 
 	/** workerd keeps KV, SQL and the alarm in one database; here they live in two, so a savepoint spans both. */
 	private _openSavepoint(onFirstWrite = false): StorageSavepoint {
-		return new StorageSavepoint(this.db, this.sql._getDb(), onFirstWrite, this._alarmVersion, this._alarmRun)
+		return new StorageSavepoint(this.db, this.sql._getDb(), onFirstWrite, this._alarmVersion)
 	}
 
 	private _rollback(savepoint: StorageSavepoint): void {
@@ -601,7 +601,7 @@ export class SqliteDurableObjectStorage {
 		// The alarm scheduler was told about the rolled-back setAlarm()/deleteAlarm() — resync it.
 		if (savepoint.alarmVersion !== this._alarmVersion) {
 			this._alarmVersion++
-			this._alarmRun = savepoint.alarmRun
+			this._alarmRun = this._currentRun
 			this._onAlarmSet?.(this._readAlarm())
 		}
 	}
@@ -614,10 +614,13 @@ export class SqliteDurableObjectStorage {
 
 	/** The alarm being handled, until it is deleted, set or its handler fails. */
 	private _alarmRun: AlarmRun | null = null
+	/** The latest run, also after its alarm was set or deleted: a rollback can bring that alarm back. */
+	private _currentRun: AlarmRun | null = null
 
 	/** @internal Marks the alarm stored for `time` as being handled by an earlier executor of this object. */
 	_setRunningAlarm(time: number): void {
-		this._alarmRun = { time, active: true }
+		this._currentRun = { time, active: true }
+		this._alarmRun = this._currentRun
 	}
 
 	/**
@@ -626,11 +629,12 @@ export class SqliteDurableObjectStorage {
 	 */
 	async _runAlarm(time: number | null, handler: () => Promise<void>): Promise<void> {
 		const run: AlarmRun = { time, active: true }
+		this._currentRun = run
 		// An alarm set since this one fired stays.
 		if (this._storedAlarm() === time) this._alarmRun = run
 		try {
 			await handler()
-			await deleteFiredAlarm(this.db, this.namespace, this.id, time, () => this._alarmRun === run)
+			if (this._alarmRun === run) await deleteFiredAlarm(this.db, this.namespace, this.id, time, () => this._alarmRun === run)
 			if (this._alarmRun === run) {
 				this._alarmVersion++
 				this._alarmRun = null
@@ -719,7 +723,7 @@ class StorageSavepoint {
 	private readonly sql: OpenTransaction
 
 	/** With `onFirstWrite` each connection takes its write lock at its first write, for a `transaction()` that may await. */
-	constructor(kvDb: Database, sqlDb: Database, onFirstWrite: boolean, readonly alarmVersion: number, readonly alarmRun: AlarmRun | null) {
+	constructor(kvDb: Database, sqlDb: Database, onFirstWrite: boolean, readonly alarmVersion: number) {
 		const open = onFirstWrite ? openTransactionOnFirstWrite : openTransaction
 		this.kv = open(kvDb)
 		try {
@@ -1113,6 +1117,8 @@ const MAX_ALARM_RETRIES = 6
 interface AlarmAttempt {
 	/** The stored alarm that fired; null when the dashboard triggered the handler without one. */
 	time: number | null
+	/** False while the instance is created for this attempt: its constructor still sees the alarm, as in workerd. */
+	started: boolean
 	/** Set when the alarm is set or deleted during the attempt. */
 	changed: boolean
 }
@@ -1322,11 +1328,12 @@ export class DurableObjectNamespaceImpl {
 	/** @internal Fire the alarm handler on a DO instance */
 	private async _fireAlarm(idStr: string, retryCount: number): Promise<void> {
 		let executor: DOExecutor | null
-		const attempt: AlarmAttempt = { time: null, changed: false }
+		const attempt: AlarmAttempt = { time: null, started: false, changed: false }
 		try {
 			attempt.time = this._storedAlarm(idStr)
 			this.runningAlarms.set(idStr, attempt)
 			executor = this._getOrCreateExecutor(idStr)
+			attempt.started = true
 		} catch (e) {
 			this.runningAlarms.delete(idStr)
 			// Creating the executor writes to the database, and nobody else would fire this alarm again.
@@ -1427,6 +1434,7 @@ export class DurableObjectNamespaceImpl {
 			.query('INSERT OR IGNORE INTO do_instances (namespace, id, name) VALUES (?, ?, ?)')
 			.run(this.namespaceName, idStr, id.name ?? null)
 
+		const attempt = this.runningAlarms.get(idStr)
 		const executor = this._getFactory().create({
 			compatibility: this._compatibility,
 			id,
@@ -1441,7 +1449,7 @@ export class DurableObjectNamespaceImpl {
 			// Serialize a respawn behind the prior executor's container teardown
 			// (container DOs only — see `_disposing`).
 			_priorDisposal: this._containerConfig ? this._disposing.get(idStr) : undefined,
-			_runningAlarm: this.runningAlarms.get(idStr)?.time ?? undefined,
+			_runningAlarm: attempt?.started && attempt.time !== null ? attempt.time : undefined,
 			onAlarmSet: (time) => {
 				this._markAlarmChanged(idStr)
 				if (time === null) {

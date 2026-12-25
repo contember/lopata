@@ -366,9 +366,9 @@ async function initWorker(workerConfig: WorkerConfig) {
 			}
 
 			case 'alarm': {
-				await state.storage._runAlarm(cmd.time, async () => {
-					await state._enter()
-					try {
+				await state._enter()
+				try {
+					await state.storage._runAlarm(cmd.time, async () => {
 						const alarmFn = (instance as any).alarm
 						if (typeof alarmFn === 'function') {
 							await alarmFn.call(instance, {
@@ -376,11 +376,11 @@ async function initWorker(workerConfig: WorkerConfig) {
 								isRetry: cmd.retryCount > 0,
 							})
 						}
-					} finally {
-						state._exit()
-					}
-				})
-				return { result: { type: 'alarm' } }
+					})
+					return { result: { type: 'alarm' } }
+				} finally {
+					state._exit()
+				}
 			}
 
 			case 'cleanup': {

@@ -215,6 +215,67 @@ describe('alarms', () => {
 		expect(await object.storedAlarm()).toBe(later)
 	})
 
+	test('a constructor sees the alarm that wakes the object, so it does not replace it', async () => {
+		const due = Date.now() + 30
+		const first = openObject(async () => {})
+		await first.schedule(due)
+		first.namespace.destroy({ force: true })
+		const seen: (number | null)[] = []
+		const attempts: number[] = []
+		const object = openObject(
+			async (_storage, retryCount) => {
+				attempts.push(retryCount)
+				if (retryCount === 0) throw new Error('attempt failed')
+			},
+			ctx =>
+				void ctx.blockConcurrencyWhile(async () => {
+					await Bun.sleep(5)
+					seen.push(await ctx.storage.getAlarm())
+					if (seen[0] === null) await ctx.storage.setAlarm(Date.now() + 60_000)
+				}),
+		)
+		await until(() => attempts.length === 2)
+		await Bun.sleep(20)
+		expect(seen).toEqual([due])
+		expect(attempts).toEqual([0, 1])
+		expect(await object.storedAlarm()).toBeNull()
+	})
+
+	test('an alarm that set its next one does not wait for an unrelated open transaction', async () => {
+		const later = Date.now() + 60_000
+		const release = Promise.withResolvers<void>()
+		const object = openObject(storage => storage.setAlarm(later))
+		await object.schedule(Date.now() + 60_000)
+		const transaction = object.storages[0]?.transaction(() => release.promise)
+		await object.trigger()
+		release.resolve()
+		await transaction
+		expect(await object.storedAlarm()).toBe(later)
+	})
+
+	test('an alarm write of an unrelated transaction that rolls back does not run the handled alarm twice', async () => {
+		let runs = 0
+		const release = Promise.withResolvers<void>()
+		const started = Promise.withResolvers<void>()
+		const object = openObject(async () => {
+			runs++
+			started.resolve()
+			await Bun.sleep(60)
+		})
+		await object.schedule(Date.now() + 30)
+		const transaction = object.storages[0]?.transaction(async txn => {
+			await release.promise
+			await txn.setAlarm(Date.now() + 60_000)
+			throw new Error('undo')
+		})
+		await started.promise
+		release.resolve()
+		await expect(transaction).rejects.toThrow('undo')
+		await Bun.sleep(150)
+		expect(runs).toBe(1)
+		expect(await object.storedAlarm()).toBeNull()
+	})
+
 	test('a handled alarm does not come back when an unrelated open transaction rolls back', async () => {
 		let runs = 0
 		const release = Promise.withResolvers<void>()

@@ -118,10 +118,10 @@ export class InProcessExecutor implements DOExecutor {
 	}
 
 	async executeAlarm(retryCount: number, time: number | null): Promise<void> {
-		return this._invoke(() =>
-			this._state.storage._runAlarm(time, async () => {
-				await this._state._enter()
-				try {
+		return this._invoke(async () => {
+			await this._state._enter()
+			try {
+				await this._state.storage._runAlarm(time, async () => {
 					const alarmFn = (this._instance as unknown as Record<string, unknown>).alarm
 					if (typeof alarmFn === 'function') {
 						await alarmFn.call(this._instance, {
@@ -129,11 +129,11 @@ export class InProcessExecutor implements DOExecutor {
 							isRetry: retryCount > 0,
 						})
 					}
-				} finally {
-					this._state._exit()
-				}
-			})
-		)
+				})
+			} finally {
+				this._state._exit()
+			}
+		})
 	}
 
 	getAbortPolicy(): DOAbortPolicy | undefined {
