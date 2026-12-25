@@ -137,6 +137,7 @@ export class SqlStorage {
 			} else {
 				this._db = new Database(':memory:')
 			}
+			this._db.run('PRAGMA foreign_keys = ON')
 		}
 		return this._db
 	}
@@ -167,7 +168,7 @@ export class SqlStorage {
 				// workerd accepts several semicolon-separated statements and returns the cursor of the last one.
 				// On Cloudflare the implicit transaction around the event rolls back a failed exec(); runStatements'
 				// savepoint gives the same all-or-nothing outcome here.
-				return runStatements(db, query, lastSql => this._execOne(db, lastSql, bindings))
+				return runStatements(db, query, lastSql => this._execOne(db, lastSql, bindings), 'applies')
 			},
 		)
 	}
@@ -552,15 +553,14 @@ export class SqliteDurableObjectStorage {
 		try {
 			const savepoint = this._openSavepoint()
 			const txn = new DurableObjectTransaction(this, () => this._rollback(savepoint))
-			let result: T
 			try {
-				result = await openAsyncTransactions.run([...outer, frame], () => closure(txn))
+				const result = await openAsyncTransactions.run([...outer, frame], () => closure(txn))
+				if (!txn.rolledBack) savepoint.release()
+				return result
 			} catch (e) {
 				txn.rollback()
 				throw e
 			}
-			if (!txn.rolledBack) savepoint.release()
-			return result
 		} finally {
 			frame.active = false
 			unlock?.()
@@ -570,20 +570,19 @@ export class SqliteDurableObjectStorage {
 	/** Runs `callback` in a savepoint; nested calls nest, and a throw rolls back KV, SQL and alarm writes. */
 	transactionSync<T>(callback: () => T): T {
 		const savepoint = this._openSavepoint()
-		let result: T
 		try {
-			result = callback()
+			const result = callback()
+			savepoint.release()
+			return result
 		} catch (e) {
 			this._rollback(savepoint)
 			throw e
 		}
-		savepoint.release()
-		return result
 	}
 
 	/** workerd keeps KV, SQL and the alarm in one database; here they live in two, so a savepoint spans both. */
 	private _openSavepoint(): StorageSavepoint {
-		return new StorageSavepoint([this.db, this.sql._getDb()], this._alarmVersion)
+		return new StorageSavepoint(this.db, this.sql._getDb(), this._alarmVersion)
 	}
 
 	private _rollback(savepoint: StorageSavepoint): void {
@@ -635,21 +634,22 @@ export class SqliteDurableObjectStorage {
 	}
 }
 
-/** A savepoint opened on several connections at once, released or rolled back together. */
+/** A savepoint opened on the KV and the SQL connection at once, released or rolled back together. */
 class StorageSavepoint {
 	private static nextId = 0
 	private readonly name = `lopata_do_txn_${StorageSavepoint.nextId++}`
 
-	constructor(private readonly dbs: Database[], readonly alarmVersion: number) {
-		for (const db of dbs) db.run(`SAVEPOINT ${this.name}`)
+	constructor(private readonly kv: Database, private readonly sql: Database, readonly alarmVersion: number) {
+		for (const db of [kv, sql]) db.run(`SAVEPOINT ${this.name}`)
 	}
 
+	/** SQL goes first: a deferred foreign key violation fails its release, and both can still be rolled back. */
 	release(): void {
-		for (const db of this.dbs) db.run(`RELEASE ${this.name}`)
+		for (const db of [this.sql, this.kv]) db.run(`RELEASE ${this.name}`)
 	}
 
 	rollback(): void {
-		for (const db of this.dbs) {
+		for (const db of [this.kv, this.sql]) {
 			db.run(`ROLLBACK TO ${this.name}`)
 			db.run(`RELEASE ${this.name}`)
 		}

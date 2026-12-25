@@ -72,8 +72,16 @@ function connectionState(db: Database): ConnectionState {
 		.get()!
 }
 
-/** Runs `sql` the way a D1 query runs (workerd SqliteDatabase::prepareSql, MULTI mode), returning the rows of the last statement. */
+/**
+ * Runs `sql` the way a D1 query runs. Cloudflare runs every query in a transaction, so `PRAGMA foreign_keys` does nothing
+ * and `PRAGMA defer_foreign_keys` ends with the query; outside a transaction both would change the connection for good.
+ */
 function executeQuery(db: Database, sql: string, params: D1Value[]): QueryOutput {
+	return /\bpragma\b/i.test(sql) ? inSavepoint(db, () => runQuery(db, sql, params)) : runQuery(db, sql, params)
+}
+
+/** Runs every statement of `sql` (workerd SqliteDatabase::prepareSql, MULTI mode), returning the rows of the last one. */
+function runQuery(db: Database, sql: string, params: D1Value[]): QueryOutput {
 	const start = performance.now()
 	const before = connectionState(db)
 	const { columns, rows, beforeLast } = runStatements(db, sql, (lastSql, ranLeading) => {
@@ -186,6 +194,7 @@ export class LocalD1Database {
 
 	constructor(db: Database) {
 		this.db = db
+		db.run('PRAGMA foreign_keys = ON')
 	}
 
 	prepare(sql: string): LocalD1PreparedStatement {
@@ -202,22 +211,26 @@ export class LocalD1Database {
 			// Cloudflare sends each line as its own query, all in one request that runs as one transaction
 			// (workerd d1-api.ts exec(), Miniflare's transactionSync), so a statement cannot span lines.
 			const lines = sql.trim().split('\n')
-			return inSavepoint(this.db, () => {
-				let count = 0
-				let duration = 0
-				for (const [index, line] of lines.entries()) {
-					// Blank and comment-only lines are skipped, as Miniflare does.
-					if (splitStatements(line).length === 0) continue
-					try {
+			let failing = ''
+			try {
+				return inSavepoint(this.db, () => {
+					let count = 0
+					let duration = 0
+					for (const [index, line] of lines.entries()) {
+						// Blank and comment-only lines are skipped, as Miniflare does.
+						if (splitStatements(line).length === 0) continue
+						failing = `Error in line ${index + 1}: ${line}: `
 						duration += executeQuery(this.db, line, []).meta.duration
-					} catch (e) {
-						const reason = `Error in line ${index + 1}: ${line}: ${e instanceof Error ? e.message : String(e)}`
-						throw new Error(`D1_EXEC_ERROR: ${reason}`, { cause: new Error(reason) })
+						count++
 					}
-					count++
-				}
-				return { count, duration }
-			})
+					// A deferred foreign key violation fails the commit, which belongs to no line.
+					failing = ''
+					return { count, duration }
+				})
+			} catch (e) {
+				const reason = `${failing}${e instanceof Error ? e.message : String(e)}`
+				throw new Error(`D1_EXEC_ERROR: ${reason}`, { cause: new Error(reason) })
+			}
 		} finally {
 			unlock()
 		}

@@ -444,6 +444,69 @@ describe('SqlStorage.exec', () => {
 		sql.exec('CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)')
 	})
 
+	test('a deferred violation found at the end of a transaction rolls back KV and SQL and leaves storage usable', async () => {
+		const db = new Database(':memory:')
+		runMigrations(db)
+		const storage = new SqliteDurableObjectStorage(db, 'TestDO', 'instance1')
+		const { sql } = storage
+		sql.exec('CREATE TABLE rooms (id INTEGER PRIMARY KEY); CREATE TABLE messages (room_id INTEGER NOT NULL REFERENCES rooms(id));')
+		const orphan = () => {
+			sql.exec('PRAGMA defer_foreign_keys = ON')
+			storage.kv.put('written', true)
+			sql.exec('INSERT INTO messages VALUES (1)')
+		}
+		expect(() => storage.transactionSync(orphan)).toThrow('FOREIGN KEY constraint failed')
+		await expect(storage.transaction(async () => orphan())).rejects.toThrow('FOREIGN KEY constraint failed')
+		expect(storage.kv.get('written')).toBeUndefined()
+		expect(sql.exec('SELECT * FROM messages').toArray()).toEqual([])
+		expect(db.inTransaction).toBe(false)
+		expect(sql._getDb().inTransaction).toBe(false)
+	})
+
+	test('foreign keys are enforced: an orphan row is refused, a delete cascades', () => {
+		sql.exec(`
+			CREATE TABLE rooms (id INTEGER PRIMARY KEY);
+			CREATE TABLE messages (id INTEGER PRIMARY KEY, room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE);
+			INSERT INTO rooms VALUES (1);
+			INSERT INTO messages VALUES (10, 1);
+		`)
+		expect(() => sql.exec('INSERT INTO messages VALUES (20, 2)')).toThrow('FOREIGN KEY constraint failed')
+		sql.exec('DELETE FROM rooms WHERE id = 1')
+		expect(sql.exec('SELECT id FROM messages').toArray()).toEqual([])
+	})
+
+	test.each([
+		'PRAGMA foreign_keys = OFF',
+		'-- rebuild\nPRAGMA "foreign_keys" = OFF',
+		'PRAGMA defer_foreign_keys = ON; SELECT 1; PRAGMA foreign_keys = OFF',
+	])(
+		'%s before the first write of one exec() lets it rebuild a parent table without the cascade',
+		(pragma) => {
+			sql.exec(`
+				CREATE TABLE rooms (id INTEGER PRIMARY KEY);
+				CREATE TABLE messages (id INTEGER PRIMARY KEY, room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE);
+				INSERT INTO rooms VALUES (1);
+				INSERT INTO messages VALUES (10, 1);
+			`)
+			sql.exec(`
+				${pragma};
+				CREATE TABLE rooms_new (id INTEGER PRIMARY KEY, name TEXT);
+				INSERT INTO rooms_new (id) SELECT id FROM rooms;
+				DROP TABLE rooms;
+				ALTER TABLE rooms_new RENAME TO rooms;
+			`)
+			expect(sql.exec('SELECT id FROM messages').toArray()).toEqual([{ id: 10 }])
+		},
+	)
+
+	test('PRAGMA foreign_keys applies as the last statement of an exec() without a write', () => {
+		const enforced = () => sql.exec('PRAGMA foreign_keys').one().foreign_keys
+		sql.exec('SELECT 1; PRAGMA foreign_keys = OFF')
+		expect(enforced()).toBe(0)
+		sql.exec('PRAGMA foreign_keys = OFF; PRAGMA foreign_keys = ON')
+		expect(enforced()).toBe(1)
+	})
+
 	test('SELECT returns rows', () => {
 		sql.exec('INSERT INTO t (name) VALUES (?)', 'alice')
 		const cursor = sql.exec('SELECT * FROM t')

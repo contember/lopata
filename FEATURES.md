@@ -532,6 +532,7 @@ Short overview of Cloudflare Workers features added in 2026. Each entry lists wh
 - ✅ `db.exec(query)` — execute raw SQL, one query per line (a statement spanning lines throws `D1_EXEC_ERROR`, as on Cloudflare); all lines run in one transaction
 - ✅ `db.dump()` — export database as ArrayBuffer
 - ⚠️ `db.withSession(option?)` — returns session object (stub, no real replication)
+- ✅ Foreign keys are enforced in queries, batches and migrations, as on D1. `PRAGMA foreign_keys` has no effect; `PRAGMA defer_foreign_keys = ON` defers the check to the end of the query, batch or migration
 
 ### 3.2 D1PreparedStatement Methods
 
@@ -744,6 +745,8 @@ Short overview of Cloudflare Workers features added in 2026. Each entry lists wh
 
 - ✅ `storage.sql.exec(query, ...bindings)` — execute SQL, returns SqlStorageCursor (synchronous)
 - ✅ `storage.sql.databaseSize` — current DB size in bytes
+- ✅ Foreign keys are enforced from the start, as in workerd; `PRAGMA foreign_keys` and `PRAGMA defer_foreign_keys` work
+- ⚠️ No implicit transaction spans separate `exec()` calls, so `PRAGMA defer_foreign_keys = ON` defers the check only within one `exec()`, `transactionSync()` or `transaction()`. A violation found at the end throws there and rolls that transaction back; Cloudflare checks at the end of the event, rolls back its uncommitted writes and resets the object
 - ✅ SqlStorageCursor: columnNames, rowsRead, rowsWritten, [Symbol.iterator], next(), toArray(), one(), raw() — all read from one position, so each row is read once, as in workerd; `raw()` returns a lazy iterator
 - ❌ Point-in-time recovery: `storage.getCurrentBookmark()`, `getBookmarkForTime()`, `onNextSessionRestoreBookmark()`
 - ❌ Known limit: 6 workerd conformance cases depend on what lopata does not provide. The 5 SQLITE_FULL critical-error and automatic-rollback cases in `sql-test` and `sync-kv-test` need workerd's test-only `setMaxPageCountForTest()` hook, and `testSessionsAPIBookmark` needs point-in-time recovery. The remaining failing case, `sql-test/default`, is one test of the whole SQL API; it stops at workerd's experimental-only `sql.ingest()` and, past that, at SQLite error messages, to which workerd appends the error offset and code (`syntax error at offset 7`).

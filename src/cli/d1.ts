@@ -118,6 +118,7 @@ export async function applyMigrations(
 
 		const db = new Database(d1DatabasePath(dataDir, database_name), { create: true })
 		db.run('PRAGMA journal_mode=WAL')
+		db.run('PRAGMA foreign_keys = ON')
 
 		db.run(`
 			CREATE TABLE IF NOT EXISTS d1_migrations (
