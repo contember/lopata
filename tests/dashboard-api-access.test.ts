@@ -51,12 +51,14 @@ function accessCases(port: number, configuredHost: string) {
 		['a client that sends no Origin', {}],
 		['the dashboard itself', { 'Origin': `http://${own}`, 'Sec-Fetch-Site': 'same-origin' }],
 		['the dashboard behind a TLS proxy', { Host: 'app.localhost', Origin: 'https://app.localhost' }],
+		['a TLS proxy that names the default port', { Host: 'app.localhost:443', Origin: 'https://app.localhost' }],
 		['an IPv4 host', { Host: `192.168.1.20:${port}`, Origin: `http://192.168.1.20:${port}` }],
 		['an IPv6 host', { Host: `[::1]:${port}` }],
 		['a configured host', { Host: `${configuredHost}:${port}`, Origin: `http://${configuredHost}:${port}` }],
 	]
 	const refused: [string, Record<string, string>][] = [
 		['a page of another site', { Origin: 'https://example.com' }],
+		['a page on another port of a TLS proxy', { Host: 'app.localhost:443', Origin: 'https://app.localhost:8443' }],
 		['a page on another local port', { Origin: 'http://localhost:3000' }],
 		['an opaque origin', { Origin: 'null' }],
 		['a cross-site request without an Origin', { 'Sec-Fetch-Site': 'cross-site' }],
@@ -101,7 +103,7 @@ describe('lopata dev', () => {
 	beforeAll(async () => {
 		writeFileSync(join(dir, 'index.ts'), 'export default { fetch: () => new Response("ok") }')
 		writeFileSync(join(dir, 'wrangler.jsonc'), JSON.stringify({ name: 'app', main: 'index.ts', compatibility_date: '2026-02-24' }))
-		writeFileSync(join(dir, 'lopata.config.ts'), "export default { main: './wrangler.jsonc', hosts: ['*.example.test'] }")
+		writeFileSync(join(dir, 'lopata.config.ts'), "export default { main: './wrangler.jsonc', hosts: ['*.Example.test'] }")
 		proc = Bun.spawn(['bun', CLI_PATH, 'dev', '--host', '--port', String(CLI_PORT)], { cwd: dir, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
 		for (const stream of [proc.stdout, proc.stderr]) {
 			void (async () => {

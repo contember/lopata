@@ -11,7 +11,7 @@ function parseUrl(url: string): URL | null {
 function isAcceptedHost(hostname: string, accepted: AcceptedHosts): boolean {
 	if (hostname === 'localhost' || hostname.endsWith('.localhost')) return true
 	if (isIP(hostname.replace(/^\[|\]$/g, '')) !== 0) return true
-	return accepted === true || accepted.some(pattern => matchHost(hostname, pattern))
+	return accepted === true || accepted.some(pattern => matchHost(hostname, pattern.toLowerCase()))
 }
 
 /**
@@ -23,15 +23,21 @@ export function refuseApiRequest(headers: Headers, accepted: AcceptedHosts): Res
 	const target = parseUrl(`http://${host}`)
 	if (!target || !isAcceptedHost(target.hostname, accepted)) {
 		return refusal(
-			`The dashboard API does not accept the host "${host}". Use localhost, *.localhost or an IP address, or add the host to "hosts" in lopata.config.ts or in the options of the Vite plugin.`,
+			`The dashboard API does not accept the host "${host}". Use localhost, *.localhost or an IP address, or add the host to "hosts" in lopata.config.ts, or to "server.allowedHosts" in the Vite config.`,
 		)
 	}
 
-	// Only hosts are compared: behind a TLS proxy the page is on https and this server on http.
 	const origin = headers.get('origin')
 	const site = headers.get('sec-fetch-site')
-	const samePage = origin !== null ? parseUrl(origin)?.host === target.host : site === null || site === 'same-origin' || site === 'none'
-	return samePage ? null : refusal('The dashboard API accepts requests only from pages of its own origin.')
+	const samePage = origin !== null ? isHostOf(origin, host) : site === null || site === 'same-origin' || site === 'none'
+	if (samePage) return null
+	return refusal('The dashboard API accepts requests only from pages of its own origin. A proxy in front of it has to forward the Host header.')
+}
+
+/** Only hosts are compared, `host` read with the protocol of the page: behind a TLS proxy the page is on https and this server on http. */
+function isHostOf(origin: string, host: string): boolean {
+	const page = parseUrl(origin)
+	return page !== null && parseUrl(`${page.protocol}//${host}`)?.host === page.host
 }
 
 function refusal(error: string): Response {
