@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite'
-import { beforeEach, describe, expect, test } from 'bun:test'
+import { beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -12,6 +12,7 @@ import {
 	LocalD1PreparedStatement,
 	openD1Database,
 } from '../src/bindings/d1'
+import { applyMigrations } from '../src/cli/d1'
 
 let db: Database
 let d1: LocalD1Database
@@ -569,5 +570,94 @@ describe('dashboard console', () => {
 		db.run('CREATE TABLE t (v TEXT)')
 		expect(() => runConsoleQuery(db, "INSERT INTO t VALUES ('a'); SELECT * FROM missing")).toThrow('no such table')
 		expect(db.query('SELECT count(*) AS c FROM t').get()).toEqual({ c: 0 })
+	})
+})
+
+describe('foreign keys', () => {
+	const SCHEMA = `
+		CREATE TABLE authors (id INTEGER PRIMARY KEY);
+		CREATE TABLE books (id INTEGER PRIMARY KEY, author_id INTEGER NOT NULL REFERENCES authors(id) ON DELETE CASCADE);
+		CREATE TABLE loans (id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL REFERENCES books(id));
+	`
+	const SEED = 'INSERT INTO authors VALUES (1), (2); INSERT INTO books VALUES (10, 1), (20, 2);'
+
+	test('a row that references a missing parent is refused', async () => {
+		await d1.prepare(SCHEMA).run()
+		const orphan = d1.prepare('INSERT INTO books VALUES (30, 3)')
+		await expect(orphan.run()).rejects.toThrow('D1_ERROR: FOREIGN KEY constraint failed')
+		await expect(d1.batch([d1.prepare('INSERT INTO authors VALUES (1)'), orphan])).rejects.toThrow('FOREIGN KEY constraint failed')
+		expect(await d1.prepare('SELECT count(*) AS c FROM authors').first<number>('c')).toBe(0)
+	})
+
+	test('deleting a parent cascades, or is refused while a child without a cascade references it', async () => {
+		await d1.prepare(SCHEMA + SEED).run()
+		await d1.prepare('INSERT INTO loans VALUES (100, 20)').run()
+		await d1.prepare('DELETE FROM authors WHERE id = 1').run()
+		expect((await d1.prepare('SELECT id FROM books').all()).results).toEqual([{ id: 20 }])
+		await expect(d1.prepare('DELETE FROM authors WHERE id = 2').run()).rejects.toThrow('FOREIGN KEY constraint failed')
+	})
+
+	test('PRAGMA foreign_keys cannot turn enforcement off, defer_foreign_keys lasts for one query', async () => {
+		await d1.prepare(SCHEMA).run()
+		await d1.prepare('PRAGMA foreign_keys = OFF').run()
+		await expect(d1.prepare('INSERT INTO books VALUES (30, 3)').run()).rejects.toThrow('FOREIGN KEY constraint failed')
+
+		await d1.prepare('PRAGMA defer_foreign_keys = ON; INSERT INTO books VALUES (30, 3); INSERT INTO authors VALUES (3)').run()
+		await d1.prepare('PRAGMA defer_foreign_keys = ON').run()
+		await expect(d1.batch([d1.prepare('INSERT INTO books VALUES (40, 4)'), d1.prepare('INSERT INTO authors VALUES (4)')]))
+			.rejects.toThrow('FOREIGN KEY constraint failed')
+	})
+
+	test('the dashboard console enforces them too', () => {
+		const db = new Database(':memory:')
+		runConsoleQuery(db, SCHEMA)
+		expect(() => runConsoleQuery(db, 'INSERT INTO books VALUES (30, 3)')).toThrow('FOREIGN KEY constraint failed')
+	})
+
+	describe('in migrations', () => {
+		async function migrate(migrations: Record<string, string>, check: (d1: LocalD1Database) => Promise<void>) {
+			const dataDir = mkdtempSync(join(tmpdir(), 'd1-foreign-keys-'))
+			try {
+				const migrationsDir = join(dataDir, 'migrations')
+				mkdirSync(migrationsDir)
+				for (const [name, sql] of Object.entries(migrations)) writeFileSync(join(migrationsDir, name), sql)
+				const exit = spyOn(process, 'exit').mockImplementation(code => {
+					throw new Error(`exit ${code}`)
+				})
+				try {
+					await applyMigrations([{ binding: 'DB', database_name: 'app', database_id: 'app', migrations_dir: migrationsDir }], dataDir)
+						.catch(() => {})
+				} finally {
+					exit.mockRestore()
+				}
+				await check(openD1Database(dataDir, 'app'))
+			} finally {
+				rmSync(dataDir, { recursive: true, force: true })
+			}
+		}
+		const applied = async (d1: LocalD1Database) => (await d1.prepare('SELECT name FROM d1_migrations ORDER BY id').raw()).flat()
+
+		test('rebuilding a parent table through DROP TABLE cascades to its children', async () => {
+			const rebuild = `
+				PRAGMA foreign_keys = OFF;
+				CREATE TABLE authors_new (id INTEGER PRIMARY KEY, name TEXT);
+				INSERT INTO authors_new (id) SELECT id FROM authors;
+				DROP TABLE authors;
+				ALTER TABLE authors_new RENAME TO authors;
+			`
+			await migrate({ '0001.sql': SCHEMA + SEED, '0002.sql': rebuild }, async d1 => {
+				expect(await applied(d1)).toEqual(['0001.sql', '0002.sql'])
+				expect(await d1.prepare('SELECT count(*) AS c FROM authors').first<number>('c')).toBe(2)
+				expect(await d1.prepare('SELECT count(*) AS c FROM books').first<number>('c')).toBe(0)
+			})
+		})
+
+		test('a migration that leaves a broken reference is rolled back', async () => {
+			const orphan = 'PRAGMA defer_foreign_keys = ON; INSERT INTO books VALUES (30, 3);'
+			await migrate({ '0001.sql': SCHEMA + SEED, '0002.sql': orphan }, async d1 => {
+				expect(await applied(d1)).toEqual(['0001.sql'])
+				expect(await d1.prepare('SELECT count(*) AS c FROM books').first<number>('c')).toBe(2)
+			})
+		})
 	})
 })

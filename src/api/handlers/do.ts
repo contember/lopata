@@ -122,6 +122,7 @@ export const handlers = {
 
 		const dodb = new Database(dbPath)
 		try {
+			dodb.run('PRAGMA foreign_keys = ON')
 			const stmt = dodb.prepare(sql)
 			if (stmt.columnNames.length > 0) {
 				const rows = stmt.all() as Record<string, unknown>[]

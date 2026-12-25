@@ -72,8 +72,16 @@ function connectionState(db: Database): ConnectionState {
 		.get()!
 }
 
-/** Runs `sql` the way a D1 query runs (workerd SqliteDatabase::prepareSql, MULTI mode), returning the rows of the last statement. */
+/**
+ * Runs `sql` the way a D1 query runs. Cloudflare runs every query in a transaction, so `PRAGMA foreign_keys` does nothing
+ * and `PRAGMA defer_foreign_keys` ends with the query; outside a transaction both would change the connection for good.
+ */
 function executeQuery(db: Database, sql: string, params: D1Value[]): QueryOutput {
+	return /\bpragma\b/i.test(sql) ? inSavepoint(db, () => runQuery(db, sql, params)) : runQuery(db, sql, params)
+}
+
+/** Runs every statement of `sql` (workerd SqliteDatabase::prepareSql, MULTI mode), returning the rows of the last one. */
+function runQuery(db: Database, sql: string, params: D1Value[]): QueryOutput {
 	const start = performance.now()
 	const before = connectionState(db)
 	const { columns, rows, beforeLast } = runStatements(db, sql, (lastSql, ranLeading) => {
@@ -186,6 +194,7 @@ export class LocalD1Database {
 
 	constructor(db: Database) {
 		this.db = db
+		db.run('PRAGMA foreign_keys = ON')
 	}
 
 	prepare(sql: string): LocalD1PreparedStatement {

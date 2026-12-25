@@ -87,6 +87,7 @@ export const handlers = {
 
 /** Runs every statement of a console query, as a D1 query does, and shows the result of the last one. */
 export function runConsoleQuery(db: Database, sql: string): QueryResult {
+	db.run('PRAGMA foreign_keys = ON')
 	return runStatements(db, sql, lastSql => {
 		const stmt = db.prepare<Record<string, unknown>, []>(lastSql)
 		if (stmt.columnNames.length > 0) {
