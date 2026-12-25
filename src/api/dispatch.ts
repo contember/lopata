@@ -1,4 +1,3 @@
-import { withCors } from './cors'
 import { handlers as ai } from './handlers/ai'
 import { handlers as analyticsEngine } from './handlers/analytics-engine'
 import { handlers as cache } from './handlers/cache'
@@ -64,14 +63,14 @@ export async function dispatch(request: Request, ctx: HandlerContext): Promise<R
 	try {
 		const body = await request.json() as { procedure: string; input: unknown }
 		if (!body.procedure || typeof body.procedure !== 'string') {
-			return withCors(json({ error: 'procedure must be a string' }, 400))
+			return json({ error: 'procedure must be a string' }, 400)
 		}
 		const handler = allHandlers[body.procedure as keyof typeof allHandlers]
-		if (!handler) return withCors(json({ error: `Unknown procedure: ${body.procedure}` }, 404))
+		if (!handler) return json({ error: `Unknown procedure: ${body.procedure}` }, 404)
 		const result = await (handler as Function)(body.input ?? {}, ctx)
-		return withCors(json(result))
+		return json(result)
 	} catch (err) {
 		console.error('[lopata api] RPC error:', err)
-		return withCors(json({ error: String(err) }, 500))
+		return json({ error: String(err) }, 500)
 	}
 }

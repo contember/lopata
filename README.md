@@ -385,6 +385,8 @@ The built-in dashboard is available at `/__dashboard` and provides:
 - **AI** — browse AI binding request logs
 - **Containers** — manage running containers
 
+The dashboard API under `/__api` has no authentication. It accepts requests on `localhost`, `*.localhost`, any IP address, the `--listen` host and the `hosts` of `lopata.config.ts` or of the Vite plugin (there also `server.allowedHosts`), and from a browser only from pages of the same origin. Other requests, WebSocket upgrades included, get `403`, and responses carry no CORS headers. With `--host` the API is reachable from the network, and Lopata warns about it.
+
 ## Supported bindings
 
 | Binding              | Storage                         | Coverage    |

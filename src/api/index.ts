@@ -3,7 +3,7 @@ import type { GenerationManager } from '../generation-manager'
 import type { LopataConfig } from '../lopata-config'
 import type { RouteDispatcher } from '../route-matcher'
 import type { WorkerRegistry } from '../worker-registry'
-import { handlePreflight, withCors } from './cors'
+import { type AcceptedHosts, refuseApiRequest } from './access'
 import { dispatch } from './dispatch'
 import { handleR2Download, handleR2Upload } from './r2'
 import type { HandlerContext, HostRouteInfo } from './types'
@@ -34,13 +34,23 @@ export function setHostRoutes(routes: HostRouteInfo[]): void {
 	ctx.hostRoutes = routes
 }
 
-export function handleApiRequest(request: Request): Response | Promise<Response> {
-	const url = new URL(request.url)
+let acceptedHosts: AcceptedHosts = []
 
-	// CORS preflight
-	if (request.method === 'OPTIONS') {
-		return handlePreflight()
-	}
+/** Hosts the API accepts beside the local ones and those of `setHostRoutes`. */
+export function setAcceptedHosts(hosts: AcceptedHosts): void {
+	acceptedHosts = hosts
+}
+
+/** The refusal of a request the API does not accept, or null. An upgrade of `/__api/traces/ws` has to ask by itself. */
+export function checkApiAccess(headers: Headers): Response | null {
+	return refuseApiRequest(headers, acceptedHosts === true || [...acceptedHosts, ...ctx.hostRoutes.map(route => route.pattern)])
+}
+
+export function handleApiRequest(request: Request): Response | Promise<Response> {
+	const refused = checkApiAccess(request.headers)
+	if (refused) return refused
+
+	const url = new URL(request.url)
 
 	// RPC endpoint
 	if (url.pathname === '/__api/rpc' && request.method === 'POST') {
@@ -57,5 +67,5 @@ export function handleApiRequest(request: Request): Response | Promise<Response>
 		return handleR2Download(url)
 	}
 
-	return withCors(new Response('Not found', { status: 404 }))
+	return new Response('Not found', { status: 404 })
 }
