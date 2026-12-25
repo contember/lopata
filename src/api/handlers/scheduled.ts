@@ -56,14 +56,13 @@ const SPECIAL_DESCRIPTIONS: Record<string, string> = {
 }
 
 const DOW_NAMES: Record<string, string> = {
-	'0': 'Sunday',
-	'1': 'Monday',
-	'2': 'Tuesday',
-	'3': 'Wednesday',
-	'4': 'Thursday',
-	'5': 'Friday',
-	'6': 'Saturday',
-	'7': 'Sunday',
+	'1': 'Sunday',
+	'2': 'Monday',
+	'3': 'Tuesday',
+	'4': 'Wednesday',
+	'5': 'Thursday',
+	'6': 'Friday',
+	'7': 'Saturday',
 }
 const MONTH_NAMES: Record<string, string> = {
 	'1': 'January',
@@ -85,8 +84,8 @@ function formatTime(hour: string, minute: string): string {
 }
 
 function formatDow(dow: string): string {
-	if (dow === '1-5') return 'weekdays'
-	if (dow === '0,6' || dow === '6,0') return 'weekends'
+	if (dow === '2-6') return 'weekdays'
+	if (dow === '1,7' || dow === '7,1') return 'weekends'
 	const names = dow.split(',').map(d => DOW_NAMES[d] ?? d)
 	return names.join(', ')
 }
