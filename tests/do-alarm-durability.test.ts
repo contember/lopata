@@ -9,7 +9,6 @@ import {
 	DurableObjectBase,
 	DurableObjectNamespaceImpl,
 	type DurableObjectStateImpl,
-	type DurableObjectTransaction,
 	SqliteDurableObjectStorage,
 } from '../src/bindings/durable-object'
 import { runMigrations } from '../src/db'
@@ -278,63 +277,35 @@ describe('alarms', () => {
 		expect(await object.storedAlarm()).toBeNull()
 	})
 
-	/** The alarm is handled while a transaction of another request holds a changed alarm; then the transaction rolls back. */
-	test.each<[string, (txn: DurableObjectTransaction) => Promise<void>]>([
-		['sets', txn => txn.setAlarm(Date.now() + 60_000)],
-		['deletes', txn => txn.deleteAlarm()],
-	])('an alarm handled while a transaction that %s it is open does not run again after the rollback', async (_name, change) => {
+	// The rollback of a transaction another request holds open takes the writes of the handler with it, so the alarm has to repeat.
+	test('an alarm the handler set while an unrelated transaction was open is not lost when it rolls back', async () => {
 		let runs = 0
 		const started = Promise.withResolvers<void>()
-		const changed = Promise.withResolvers<void>()
-		const finished = Promise.withResolvers<void>()
+		const opened = Promise.withResolvers<void>()
+		const handled = Promise.withResolvers<void>()
 		const release = Promise.withResolvers<void>()
-		const object = openObject(async () => {
+		const object = openObject(async storage => {
 			runs++
 			started.resolve()
-			await changed.promise
-			finished.resolve()
+			await opened.promise
+			await storage.setAlarm(Date.now() + 60_000)
+			handled.resolve()
 		})
 		await object.schedule(Date.now() + 10)
 		await started.promise
 		const transaction = object.storages[0]?.transaction(async txn => {
-			await change(txn)
-			changed.resolve()
+			await txn.put('unrelated', 1)
+			opened.resolve()
 			await release.promise
 			throw new Error('undo')
 		})
-		await finished.promise
-		await Bun.sleep(20)
-		release.resolve()
-		await expect(transaction).rejects.toThrow('undo')
-		await Bun.sleep(150)
-		expect(runs).toBe(1)
-		expect(await object.storedAlarm()).toBeNull()
-	})
-
-	test('an alarm whose handler failed while a transaction that changed it was open is retried after the rollback', async () => {
-		let runs = 0
-		const started = Promise.withResolvers<void>()
-		const changed = Promise.withResolvers<void>()
-		const release = Promise.withResolvers<void>()
-		const object = openObject(async () => {
-			if (++runs > 1) return
-			started.resolve()
-			await changed.promise
-			throw new Error('fail once')
-		})
-		await object.schedule(Date.now() + 10)
-		await started.promise
-		const transaction = object.storages[0]?.transaction(async txn => {
-			await txn.deleteAlarm()
-			changed.resolve()
-			await release.promise
-			throw new Error('undo')
-		})
-		await changed.promise
+		await handled.promise
 		await Bun.sleep(20)
 		release.resolve()
 		await expect(transaction).rejects.toThrow('undo')
 		await until(() => runs === 2)
+		await Bun.sleep(20)
+		expect(await object.storedAlarm()).not.toBeNull()
 	})
 
 	test('an alarm set for the very time of the handled one survives a rolled-back alarm write', async () => {

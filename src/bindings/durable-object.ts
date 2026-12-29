@@ -604,11 +604,6 @@ export class SqliteDurableObjectStorage {
 			// A run that began after the savepoint handles the alarm that the rollback brings back.
 			this._alarmRun = this._currentRun === savepoint.currentRun ? savepoint.alarmRun : this._currentRun
 			this._onAlarmSet?.(this._readAlarm())
-			const run = this._alarmRun
-			// Its handler finished while the transaction was open, so nobody else deletes the alarm that came back.
-			if (run?.succeeded) {
-				deleteFiredAlarm(this.db, this.namespace, this.id, run.time, () => this._alarmRun === run).catch((e: unknown) => persistError(e, 'alarm'))
-			}
 		}
 	}
 
@@ -625,7 +620,7 @@ export class SqliteDurableObjectStorage {
 
 	/** @internal Marks the alarm stored for `time` as being handled by an earlier executor of this object. */
 	_setRunningAlarm(time: number): void {
-		this._currentRun = { time, active: true, succeeded: false }
+		this._currentRun = { time, active: true }
 		this._alarmRun = this._currentRun
 	}
 
@@ -634,13 +629,12 @@ export class SqliteDurableObjectStorage {
 	 * the stored one is deleted only after the handler succeeds: a process that ends before that runs it again after a restart.
 	 */
 	async _runAlarm(time: number | null, handler: () => Promise<void>): Promise<void> {
-		const run: AlarmRun = { time, active: true, succeeded: false }
+		const run: AlarmRun = { time, active: true }
 		this._currentRun = run
 		// An alarm set since this one fired stays.
 		if (this._storedAlarm() === time) this._alarmRun = run
 		try {
 			await handler()
-			run.succeeded = true
 			if (this._alarmRun === run) await deleteFiredAlarm(this.db, this.namespace, this.id, time, () => this._alarmRun === run)
 			if (this._alarmRun === run) {
 				this._alarmVersion++
@@ -662,8 +656,7 @@ export class SqliteDurableObjectStorage {
 
 	private _readAlarm(): number | null {
 		const time = this._storedAlarm()
-		const run = this._alarmRun
-		return (run?.active || run?.succeeded) && run.time === time ? null : time
+		return this._alarmRun?.active && this._alarmRun.time === time ? null : time
 	}
 
 	private _storedAlarm(): number | null {
@@ -699,8 +692,6 @@ interface AlarmRun {
 	/** The stored alarm that fired; null when the dashboard triggered the handler without one. */
 	time: number | null
 	active: boolean
-	/** The handler finished: the alarm is handled, even when a rollback brings its row back. */
-	succeeded: boolean
 }
 
 /** How long to wait after a locked database; `busy_timeout` has already passed by then. */
