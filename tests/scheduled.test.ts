@@ -338,6 +338,24 @@ describe('Cloudflare weekdays and time zone', () => {
 		expect(at('0 0 1 NOV-FEB *', Date.UTC(2025, 5, 1))).toBe(false)
 	})
 
+	test.each([
+		'60 * * * *',
+		'0 24-2 * * *',
+		'0 0 32 * MON',
+		'0 0 0 * *',
+		'0 0 32W * *',
+		'0 0 * DEC-XYZ *',
+		'0 0 * 13 *',
+		'5x * * * *',
+		'1-99/2 * * * *',
+		'0 0 * * MON-',
+	])(
+		'%s is refused',
+		(cron) => {
+			expect(() => parseCron(cron)).toThrow(/Invalid/)
+		},
+	)
+
 	test('a day of month and a day of week together match either of them', () => {
 		/** Days of June 2025 on which `cron` runs at noon; the 1st is a Sunday. */
 		const juneDays = (cron: string) =>
@@ -368,6 +386,18 @@ describe('Cloudflare weekdays and time zone', () => {
 			'At 02:00 UTC on weekends',
 			'At 02:00 UTC on day 13 of the month or on Monday',
 			'Every day at midnight UTC',
+		])
+	})
+
+	test('the dashboard names every constraint of a schedule with a step', () => {
+		const crons = ['*/15 * * * *', '*/15 9 13 * MON', '*/5 * * * SUN', '0 */2 * * *', '0 */2 * JAN *', '0,30 9-17 * * *']
+		expect(describeCrons(crons).map(t => t.description)).toEqual([
+			'Every 15 minutes',
+			'Every 15 minutes of hour 9 UTC on day 13 of the month or on Monday',
+			'Every 5 minutes on Sunday',
+			'Every 2 hours',
+			'Every 2 hours in JAN',
+			'At minute 0,30 of hour 9-17 UTC',
 		])
 	})
 

@@ -61,16 +61,13 @@ const SPECIAL_CRONS: Record<string, string> = {
 	'@annually': '0 0 1 1 *',
 }
 
-function resolveToken(token: string, names: Record<string, number> | null): number {
-	if (names) {
-		const upper = token.toUpperCase()
-		if (upper in names) return names[upper]!
-	}
-	return parseInt(token, 10)
+/** The number a token stands for; NaN when it is neither a name nor a number. */
+function tokenValue(token: string, names: Record<string, number> | null): number {
+	return names?.[token.toUpperCase()] ?? (/^\d+$/.test(token) ? Number(token) : NaN)
 }
 
 function resolveWeekday(token: string): number {
-	const day = resolveToken(token, DAY_NAMES)
+	const day = tokenValue(token, DAY_NAMES)
 	if (day >= 1 && day <= 7) return day
 	throw new Error(
 		`Invalid day of week "${token}" in a cron expression: Cloudflare counts weekdays from 1 = Sunday to 7 = Saturday and refuses 0. Names such as SUN or MON-FRI avoid the numbering.`,
@@ -140,7 +137,11 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 
 	// Collect matchers for each comma-separated part
 	const matchers: CronFieldMatcher[] = []
-	const resolve = fieldType === 'dayOfWeek' ? resolveWeekday : (token: string) => resolveToken(token, names)
+	const resolve = fieldType === 'dayOfWeek' ? resolveWeekday : (token: string) => {
+		const value = tokenValue(token, names)
+		if (value >= min && value <= max) return value
+		throw new Error(`Invalid value "${token}" in a cron expression: expected ${min} to ${max}`)
+	}
 
 	for (const part of field.split(',')) {
 		// LW — last weekday of month (day-of-month field only)
@@ -171,7 +172,7 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 		if (fieldType === 'dayOfMonth') {
 			const wMatch = part.match(/^(\d+)W$/i)
 			if (wMatch) {
-				const targetDay = parseInt(wMatch[1]!, 10)
+				const targetDay = resolve(wMatch[1]!)
 				matchers.push((_value, date) => {
 					return date.getUTCDate() === nearestWeekday(date.getUTCFullYear(), date.getUTCMonth() + 1, targetDay)
 				})

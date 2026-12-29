@@ -105,6 +105,10 @@ function formatMonth(month: string): string {
 	return month.split(',').map(m => MONTH_NAMES[m] ?? m).join(', ')
 }
 
+function everyStep(step: string, unit: string): string {
+	return step === '1' ? `Every ${unit}` : `Every ${step} ${unit}s`
+}
+
 function cronToHuman(expression: string): string {
 	const trimmed = expression.trim()
 	const special = SPECIAL_DESCRIPTIONS[trimmed.toLowerCase()]
@@ -119,17 +123,10 @@ function cronToHuman(expression: string): string {
 		return 'Every minute'
 	}
 
-	// Step patterns: */N
-	if (minute!.startsWith('*/')) {
-		const n = minute!.slice(2)
-		return n === '1' ? 'Every minute' : `Every ${n} minutes`
-	}
-	if (hour!.startsWith('*/') && minute === '0') {
-		const n = hour!.slice(2)
-		return n === '1' ? 'Every hour' : `Every ${n} hours`
-	}
-
 	const allDates = dom === '*' && month === '*' && dow === '*'
+
+	const hourStep = minute === '0' ? /^\*\/(\d+)$/.exec(hour!) : null
+	const minuteStep = /^\*\/(\d+)$/.exec(minute!)
 
 	// minute=0, hour=* → "Every hour"
 	if (minute === '0' && hour === '*' && allDates) {
@@ -137,7 +134,7 @@ function cronToHuman(expression: string): string {
 	}
 
 	// minute=N, hour=* → "Every hour at minute N"
-	if (minute !== '*' && hour === '*' && allDates) {
+	if (minute !== '*' && !minuteStep && hour === '*' && allDates) {
 		return `Every hour at minute ${minute}`
 	}
 
@@ -145,20 +142,22 @@ function cronToHuman(expression: string): string {
 	const segments: string[] = []
 
 	// Time part
-	if (hour !== '*' && minute !== '*') {
+	const clockTime = /^\d+$/.test(hour!) && /^\d+$/.test(minute!)
+	if (hourStep) {
+		segments.push(everyStep(hourStep[1]!, 'hour'))
+	} else if (minuteStep) {
+		segments.push(everyStep(minuteStep[1]!, 'minute') + (hour === '*' ? '' : ` of hour ${hour} UTC`))
+	} else if (clockTime) {
 		segments.push(`At ${formatTime(hour!, minute!)} UTC`)
 	} else if (minute !== '*' && hour === '*') {
 		segments.push(`At minute ${minute}`)
 	} else if (hour !== '*' && minute === '*') {
 		segments.push(`Every minute of hour ${hour} UTC`)
+	} else {
+		segments.push(minute === '*' ? 'Every minute' : `At minute ${minute} of hour ${hour} UTC`)
 	}
 
-	// Frequency context
-	if (hour !== '*' && minute !== '*') {
-		if (dom === '*' && month === '*' && dow === '*') {
-			segments.unshift('Every day')
-		}
-	}
+	if (clockTime && allDates) segments.unshift('Every day')
 
 	// Date constraints
 	const days: string[] = []
