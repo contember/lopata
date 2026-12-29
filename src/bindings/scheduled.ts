@@ -12,6 +12,8 @@ type CronFieldMatcher = (value: number, date: Date) => boolean
 
 interface CronField {
 	match: CronFieldMatcher
+	/** The field is `*`: it does not restrict the date. */
+	any: boolean
 }
 
 interface ParsedCron {
@@ -121,11 +123,19 @@ function lastWeekdayOfMonth(year: number, month: number, weekday: number): numbe
 	return lastDay // should never reach here
 }
 
+/** The values from `start` to `end`. Like Cloudflare's parser, a range that ends before its start wraps around: SAT-SUN, 22-2. */
+function rangeValues(start: number, end: number, min: number, max: number): number[] {
+	const values: number[] = []
+	for (let i = start; i <= (start <= end ? end : max); i++) values.push(i)
+	if (start > end) { for (let i = min; i <= end; i++) values.push(i) }
+	return values
+}
+
 type FieldType = 'minute' | 'hour' | 'dayOfMonth' | 'month' | 'dayOfWeek'
 
 function parseField(field: string, min: number, max: number, fieldType: FieldType, names: Record<string, number> | null = null): CronField {
 	if (field === '*') {
-		return { match: () => true }
+		return { match: () => true, any: true }
 	}
 
 	// Collect matchers for each comma-separated part
@@ -209,10 +219,7 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 			if (step === 0) throw new Error(`Invalid step "${part}" in a cron expression: it must be at least 1`)
 			const start = stepMatch[1] === undefined ? min : resolve(stepMatch[1])
 			const end = stepMatch[2] === undefined ? max : resolve(stepMatch[2])
-			const values: number[] = []
-			for (let i = start; i <= end; i += step) {
-				values.push(i)
-			}
+			const values = rangeValues(start, end, min, max).filter((_, i) => i % step === 0)
 			matchers.push((value) => values.includes(value))
 			continue
 		}
@@ -222,10 +229,7 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 		if (rangeMatch) {
 			const start = resolve(rangeMatch[1]!)
 			const end = resolve(rangeMatch[2]!)
-			const values: number[] = []
-			for (let i = start; i <= end; i++) {
-				values.push(i)
-			}
+			const values = rangeValues(start, end, min, max)
 			matchers.push((value) => values.includes(value))
 			continue
 		}
@@ -237,6 +241,7 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 
 	return {
 		match: (value, date) => matchers.some(m => m(value, date)),
+		any: false,
 	}
 }
 
@@ -271,10 +276,16 @@ export function cronMatchesDate(cron: ParsedCron, date: Date): boolean {
 	return (
 		cron.minute.match(date.getUTCMinutes(), date)
 		&& cron.hour.match(date.getUTCHours(), date)
-		&& cron.dayOfMonth.match(date.getUTCDate(), date)
 		&& cron.month.match(date.getUTCMonth() + 1, date)
-		&& cron.dayOfWeek.match(date.getUTCDay() + 1, date)
+		&& dayMatches(cron, date)
 	)
+}
+
+/** As in Cloudflare's parser, a day of month and a day of week given together match a day that fits either of them. */
+function dayMatches({ dayOfMonth, dayOfWeek }: ParsedCron, date: Date): boolean {
+	const inMonth = dayOfMonth.match(date.getUTCDate(), date)
+	const inWeek = dayOfWeek.match(date.getUTCDay() + 1, date)
+	return dayOfMonth.any || dayOfWeek.any ? inMonth && inWeek : inMonth || inWeek
 }
 
 export function createScheduledController(cron: string, scheduledTime: number): ScheduledController {

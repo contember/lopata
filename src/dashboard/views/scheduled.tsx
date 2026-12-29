@@ -51,7 +51,9 @@ function ScheduledList() {
 							rows={triggers.map(t => {
 								const row = [
 									<span class="font-mono text-xs font-medium">{t.expression}</span>,
-									<span class="text-sm text-text-secondary">{t.description}</span>,
+									t.error === null
+										? <span class="text-sm text-text-secondary">{t.description}</span>
+										: <span class="text-sm text-red-500">{t.error}</span>,
 								]
 								if (triggers.some(t => t.workerName)) {
 									row.push(
@@ -73,14 +75,17 @@ function ScheduledList() {
 					)}
 				</div>
 				<ServiceInfo
-					description="Cron-based scheduled triggers. Each expression defines when the worker's scheduled handler is invoked."
+					description="Cron-based scheduled triggers. Each expression defines when the worker's scheduled handler is invoked, in UTC. Weekdays count from 1 = Sunday to 7 = Saturday."
 					stats={[
 						{ label: 'Triggers', value: triggers?.length ?? 0 },
 					]}
 					configGroups={configGroups}
 					links={[
 						{ label: 'Cron Triggers', href: 'https://developers.cloudflare.com/workers/configuration/cron-triggers/' },
-						{ label: 'Crontab Guru', href: 'https://crontab.guru/' },
+						{
+							label: 'Supported expressions',
+							href: 'https://developers.cloudflare.com/workers/configuration/cron-triggers/#supported-cron-expressions',
+						},
 					]}
 				/>
 			</div>

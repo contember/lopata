@@ -1,10 +1,23 @@
+import { parseCron } from '../../bindings/scheduled'
 import type { HandlerContext, OkResponse } from '../types'
 import { getAllConfigs } from '../types'
 
 export interface ScheduledTrigger {
 	expression: string
 	description: string
+	/** Why Cloudflare would refuse the expression; null when it is valid. */
+	error: string | null
 	workerName: string | null
+}
+
+function describeTrigger(expression: string, workerName: string | null): ScheduledTrigger {
+	let error: string | null = null
+	try {
+		parseCron(expression)
+	} catch (e) {
+		error = e instanceof Error ? e.message : String(e)
+	}
+	return { expression, description: error === null ? cronToHuman(expression) : '', error, workerName }
 }
 
 export const handlers = {
@@ -14,12 +27,12 @@ export const handlers = {
 		if (ctx.registry) {
 			for (const [name, mgr] of ctx.registry.listManagers()) {
 				for (const cron of mgr.config.triggers?.crons ?? []) {
-					triggers.push({ expression: cron, description: cronToHuman(cron), workerName: name })
+					triggers.push(describeTrigger(cron, name))
 				}
 			}
 		} else if (ctx.config) {
 			for (const cron of ctx.config.triggers?.crons ?? []) {
-				triggers.push({ expression: cron, description: cronToHuman(cron), workerName: null })
+				triggers.push(describeTrigger(cron, null))
 			}
 		}
 
@@ -46,24 +59,17 @@ export const handlers = {
 }
 
 const SPECIAL_DESCRIPTIONS: Record<string, string> = {
-	'@daily': 'Every day at midnight',
-	'@midnight': 'Every day at midnight',
+	'@daily': 'Every day at midnight UTC',
+	'@midnight': 'Every day at midnight UTC',
 	'@hourly': 'Every hour',
-	'@weekly': 'Every week (Sunday midnight)',
+	'@weekly': 'Every week (Sunday midnight UTC)',
 	'@monthly': 'First day of every month',
 	'@yearly': 'First day of every year',
 	'@annually': 'First day of every year',
 }
 
-const DOW_NAMES: Record<string, string> = {
-	'1': 'Sunday',
-	'2': 'Monday',
-	'3': 'Tuesday',
-	'4': 'Wednesday',
-	'5': 'Thursday',
-	'6': 'Friday',
-	'7': 'Saturday',
-}
+const DOW_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+
 const MONTH_NAMES: Record<string, string> = {
 	'1': 'January',
 	'2': 'February',
@@ -83,11 +89,16 @@ function formatTime(hour: string, minute: string): string {
 	return `${hour.padStart(2, '0')}:${minute.padStart(2, '0')}`
 }
 
+/** The full name of a weekday given as 1-7 or SUN-SAT. */
+function weekdayName(token: string): string {
+	return DOW_NAMES.find((name, i) => token === String(i + 1) || token.toUpperCase() === name.slice(0, 3).toUpperCase()) ?? token
+}
+
 function formatDow(dow: string): string {
-	if (dow === '2-6') return 'weekdays'
-	if (dow === '1,7' || dow === '7,1') return 'weekends'
-	const names = dow.split(',').map(d => DOW_NAMES[d] ?? d)
-	return names.join(', ')
+	const days = dow.split(',').map(part => part.split('-').map(weekdayName).join('-')).join(', ')
+	if (days === 'Monday-Friday') return 'weekdays'
+	if (['Sunday, Saturday', 'Saturday, Sunday', 'Saturday-Sunday'].includes(days)) return 'weekends'
+	return days
 }
 
 function formatMonth(month: string): string {
@@ -135,11 +146,11 @@ function cronToHuman(expression: string): string {
 
 	// Time part
 	if (hour !== '*' && minute !== '*') {
-		segments.push(`At ${formatTime(hour!, minute!)}`)
+		segments.push(`At ${formatTime(hour!, minute!)} UTC`)
 	} else if (minute !== '*' && hour === '*') {
 		segments.push(`At minute ${minute}`)
 	} else if (hour !== '*' && minute === '*') {
-		segments.push(`Every minute of hour ${hour}`)
+		segments.push(`Every minute of hour ${hour} UTC`)
 	}
 
 	// Frequency context
@@ -150,8 +161,10 @@ function cronToHuman(expression: string): string {
 	}
 
 	// Date constraints
-	if (dow !== '*') segments.push(`on ${formatDow(dow!)}`)
-	if (dom !== '*') segments.push(`on day ${dom} of the month`)
+	const days: string[] = []
+	if (dom !== '*') days.push(`on day ${dom} of the month`)
+	if (dow !== '*') days.push(`on ${formatDow(dow!)}`)
+	if (days.length > 0) segments.push(days.join(' or '))
 	if (month !== '*') segments.push(`in ${formatMonth(month!)}`)
 
 	return segments.join(' ') || expression
