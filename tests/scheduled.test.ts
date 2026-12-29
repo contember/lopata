@@ -347,6 +347,11 @@ describe('Cloudflare weekdays and time zone', () => {
 		'0 0 * DEC-XYZ *',
 		'0 0 * 13 *',
 		'5x * * * *',
+		'*/60 * * * *',
+		'0 */24 * * *',
+		'0 0 */31 * *',
+		'0 0 * * MON#6',
+		'0 0 L-31 * *',
 		'1-99/2 * * * *',
 		'0 0 * * MON-',
 	])(
@@ -365,6 +370,23 @@ describe('Cloudflare weekdays and time zone', () => {
 		expect(juneDays('0 12 13 * *')).toEqual([13])
 		expect(juneDays('0 12 * * MON')).toEqual([2, 9, 16, 23, 30])
 		expect(juneDays('0 12 13 JAN MON')).toEqual([])
+	})
+
+	test('L-n in day-of-month counts back from the last day, L-nW and nW take the nearest weekday', () => {
+		const runs = (cron: string, year: number, month: number, day: number) => cronMatchesDate(parseCron(cron), new Date(Date.UTC(year, month - 1, day)))
+		expect(runs('0 0 L-3 * *', 2025, 2, 25)).toBe(true)
+		expect(runs('0 0 L-3 * *', 2025, 2, 28)).toBe(false)
+		expect(runs('0 0 L-1W * *', 2025, 5, 30)).toBe(true)
+		expect(runs('0 0 L-1W * *', 2021, 5, 31)).toBe(true)
+		expect(runs('0 0 L-1W * *', 2020, 5, 29)).toBe(true)
+		expect(runs('0 0 31W * *', 2025, 3, 31)).toBe(true)
+		expect(runs('0 0 31W * *', 2025, 4, 30)).toBe(false)
+		expect([1, 14, 28].some(day => runs('0 0 L-30 * *', 2025, 2, day))).toBe(false)
+	})
+
+	test('* in a list stands for the first value of the field', () => {
+		const cron = parseCron('5,* * * * *')
+		expect([0, 5, 10].map(minute => cronMatchesDate(cron, new Date(Date.UTC(2025, 0, 1, 0, minute))))).toEqual([true, true, false])
 	})
 
 	test.each(['0', '0-4', '1,0', '0-6/2', '0L', '0#1', '8'])('day of week %s is refused with an explanation', (dayOfWeek) => {

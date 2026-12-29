@@ -84,10 +84,10 @@ function dayOfWeekFor(year: number, month: number, day: number): number {
 	return new Date(Date.UTC(year, month - 1, day)).getUTCDay() + 1
 }
 
-/** Find nearest weekday to the given day in the given month */
-function nearestWeekday(year: number, month: number, day: number): number {
+/** Find nearest weekday to the given day in the given month; null when the month has no such day */
+function nearestWeekday(year: number, month: number, day: number): number | null {
 	const lastDay = lastDayOfMonth(year, month)
-	day = Math.min(day, lastDay)
+	if (day > lastDay) return null
 	const dow = dayOfWeekFor(year, month, day)
 	if (dow >= 2 && dow <= 6) return day // already weekday
 	if (dow === 7) {
@@ -168,6 +168,23 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 			continue
 		}
 
+		// L-3 and L-3W in day-of-month — that many days before the last one, or the weekday nearest to it
+		if (fieldType === 'dayOfMonth') {
+			const offsetMatch = part.match(/^L-(\d+)(W?)$/i)
+			if (offsetMatch) {
+				const offset = Number(offsetMatch[1])
+				if (offset < 1 || offset > 30) throw new Error(`Invalid offset "${part}" in a cron expression: expected 1 to 30`)
+				matchers.push((_value, date) => {
+					const year = date.getUTCFullYear()
+					const month = date.getUTCMonth() + 1
+					const target = lastDayOfMonth(year, month) - offset
+					if (target < 1) return false
+					return date.getUTCDate() === (offsetMatch[2] ? nearestWeekday(year, month, target) : target)
+				})
+				continue
+			}
+		}
+
 		// W in day-of-month — nearest weekday (e.g. 15W)
 		if (fieldType === 'dayOfMonth') {
 			const wMatch = part.match(/^(\d+)W$/i)
@@ -186,6 +203,7 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 			if (hashMatch) {
 				const weekday = resolve(hashMatch[1]!)
 				const n = parseInt(hashMatch[2]!, 10)
+				if (n < 1 || n > 5) throw new Error(`Invalid occurrence "${part}" in a cron expression: expected #1 to #5`)
 				matchers.push((_value, date) => {
 					const nth = nthWeekdayOfMonth(date.getUTCFullYear(), date.getUTCMonth() + 1, weekday, n)
 					return nth !== null && date.getUTCDate() === nth
@@ -217,7 +235,7 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 		const stepMatch = part.match(/^(?:\*|([a-zA-Z0-9]+)(?:-([a-zA-Z0-9]+))?)\/(\d+)$/)
 		if (stepMatch) {
 			const step = parseInt(stepMatch[3]!, 10)
-			if (step === 0) throw new Error(`Invalid step "${part}" in a cron expression: it must be at least 1`)
+			if (step < 1 || step > max - min) throw new Error(`Invalid step "${part}" in a cron expression: expected 1 to ${max - min}`)
 			const start = stepMatch[1] === undefined ? min : resolve(stepMatch[1])
 			const end = stepMatch[2] === undefined ? max : resolve(stepMatch[2])
 			const values = rangeValues(start, end, min, max).filter((_, i) => i % step === 0)
@@ -235,8 +253,8 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 			continue
 		}
 
-		// Single value
-		const val = resolve(part)
+		// Single value; `*` in a list stands for the first value of the field, as in Cloudflare's parser
+		const val = part === '*' ? min : resolve(part)
 		matchers.push((value) => value === val)
 	}
 
