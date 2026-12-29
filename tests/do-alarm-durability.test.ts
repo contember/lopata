@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { LocalD1Database, openD1Database } from '../src/bindings/d1'
+import { WorkerExecutorFactory } from '../src/bindings/do-executor-worker'
 import {
 	DurableObjectBase,
 	DurableObjectNamespaceImpl,
@@ -351,6 +352,100 @@ describe('alarms', () => {
 		await triggered
 		expect(await object.storedAlarm()).toBeNull()
 	})
+})
+
+describe('an alarm of an object in its own thread, due while a second process holds the write lock', () => {
+	let namespace: DurableObjectNamespaceImpl
+	let release: () => Promise<void>
+
+	beforeEach(() => {
+		release = async () => {}
+		// Shorter than the 5 seconds of `lopata dev`: the wait blocks this thread, and it has to run out.
+		db.run('PRAGMA busy_timeout=100')
+		const factory = new WorkerExecutorFactory()
+		factory.configure(join(import.meta.dir, 'fixtures/do-alarm-lock-worker.ts'), join(dir, 'wrangler.json'), {
+			name: 'alarm-lock',
+			compatibility_date: '2026-02-24',
+		})
+		namespace = new DurableObjectNamespaceImpl(db, 'AlarmLock', dir, { evictionTimeoutMs: 0 }, factory)
+	})
+
+	afterEach(async () => {
+		await release()
+		namespace.destroy({ force: true })
+	})
+
+	/** Stores an alarm due at `time`; `start()` starts the namespace, which restores it. */
+	async function storeAlarm(time: number) {
+		const id = namespace.idFromName('a')
+		const storage = new SqliteDurableObjectStorage(db, 'AlarmLock', id.toString())
+		await storage.setAlarm(time)
+		return {
+			storage,
+			start: () => namespace._setExternalClass('AlarmLock', {}),
+			trigger: () => namespace.triggerAlarm(id.toString()),
+			events: async (): Promise<unknown[]> => {
+				const events: unknown = Reflect.get(namespace.get(id), 'events')
+				if (typeof events !== 'function') throw new Error('Missing RPC method')
+				const result: unknown = await events()
+				if (!Array.isArray(result)) throw new Error('Expected a list of events')
+				return result
+			},
+		}
+	}
+
+	/** Takes the write lock in another process, until `release()`. */
+	async function lockFromSecondProcess(): Promise<void> {
+		const holder = Bun.spawn([process.execPath, join(import.meta.dir, 'fixtures/hold-sqlite-lock.ts'), join(dir, 'data.sqlite')], {
+			stdin: 'pipe',
+			stdout: 'pipe',
+		})
+		release = async () => {
+			await holder.stdin.end()
+			expect(await holder.exited).toBe(0)
+		}
+		const { value } = await holder.stdout.getReader().read()
+		expect(new TextDecoder().decode(value)).toBe('locked\n')
+	}
+
+	async function waitForEvent(events: () => Promise<unknown[]>, event: string): Promise<void> {
+		const deadline = Date.now() + 10_000
+		while (!(await events()).includes(event)) {
+			if (Date.now() > deadline) throw new Error(`Timed out waiting for "${event}"`)
+			await Bun.sleep(10)
+		}
+	}
+
+	test('runs once, after the lock is gone, when the object is not loaded', async () => {
+		const due = Date.now()
+		const object = await storeAlarm(due)
+		await lockFromSecondProcess()
+		object.start()
+		await Bun.sleep(300)
+		expect(await object.storage.getAlarm()).toBe(due)
+		await release()
+		// Asking for the events would load the object, so watch the database first.
+		await until(() => db.query("SELECT 1 FROM do_storage WHERE namespace = 'AlarmLock' AND key = 'handled'").get() !== null, 10_000)
+		await waitForEvent(object.events, 'done 0')
+		await Bun.sleep(1200)
+		expect(await object.events()).toEqual(['start 0', 'done 0'])
+		expect(await object.storage.getAlarm()).toBeNull()
+	}, 20_000)
+
+	test('is retried when its handler failed on the lock', async () => {
+		const object = await storeAlarm(Date.now() + 60_000)
+		object.start()
+		expect(await object.events()).toEqual([])
+		await lockFromSecondProcess()
+		const firstAttempt = object.trigger()
+		await waitForEvent(object.events, 'locked 0')
+		await release()
+		await firstAttempt
+		await waitForEvent(object.events, 'done 1')
+		await Bun.sleep(100)
+		expect(await object.events()).toEqual(['start 0', 'locked 0', 'start 1', 'done 1'])
+		expect(await object.storage.getAlarm()).toBeNull()
+	}, 20_000)
 })
 
 describe('a transaction that reads first and writes after another connection wrote', () => {
