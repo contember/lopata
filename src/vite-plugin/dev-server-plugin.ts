@@ -383,7 +383,7 @@ export function devServerPlugin(options: DevServerPluginOptions): Plugin {
 	function resolveAuxWorker(req: IncomingMessage, url: string): { manager: RoutableManager; workerName: string } | null {
 		if (!routeDispatcher) return null
 		const parsedUrl = new URL(url, 'http://localhost')
-		const hostname = extractHostname(req.headers.host ?? '')
+		const hostname = extractHostname(nodeHeaders(req).get('host') ?? '')
 		const targetManager = routeDispatcher.resolve(parsedUrl.pathname, hostname)
 		if (!routeDispatcher.isFallback(targetManager)) {
 			return { manager: targetManager, workerName: (targetManager as any).config?.name ?? 'aux' }
