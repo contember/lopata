@@ -1,8 +1,8 @@
 import { Database } from 'bun:sqlite'
-import { beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { runConsoleQuery } from '../src/api/handlers/d1'
 import {
 	d1DatabaseNameFromFile,
@@ -668,4 +668,113 @@ describe('foreign keys', () => {
 			})
 		})
 	})
+})
+
+describe('locked by another process', () => {
+	const HOLD_MS = 1000
+	const LOCK_AND_HOLD = `
+		import { Database } from 'bun:sqlite'
+		const [path, journalMode] = process.argv.slice(-2)
+		const db = new Database(path, { create: true })
+		db.run('PRAGMA journal_mode=' + journalMode)
+		db.run('BEGIN EXCLUSIVE')
+		db.run('CREATE TABLE holder (id INTEGER)')
+		console.log(Date.now())
+		await Bun.sleep(${HOLD_MS})
+		db.run('COMMIT')
+		db.close()
+	`
+
+	let dataDir: string
+	let migrationsDir: string
+
+	beforeEach(() => {
+		dataDir = mkdtempSync(join(tmpdir(), 'd1-locked-'))
+		migrationsDir = join(dataDir, 'migrations')
+		mkdirSync(migrationsDir)
+		mkdirSync(join(dataDir, 'd1'))
+	})
+
+	afterEach(() => {
+		rmSync(dataDir, { recursive: true, force: true })
+	})
+
+	/** Runs `action` while another process holds the write lock, and checks that it waited for the release. */
+	async function whileLocked(journalMode: 'WAL' | 'DELETE', action: () => Promise<unknown>) {
+		const holder = Bun.spawn([process.execPath, '-e', LOCK_AND_HOLD, d1DatabasePath(dataDir, 'app'), journalMode], {
+			stdout: 'pipe',
+			stderr: 'inherit',
+		})
+		try {
+			const { value } = await holder.stdout.getReader().read()
+			const lockedAt = Number(new TextDecoder().decode(value))
+			expect(lockedAt).toBeGreaterThan(0)
+			await action()
+			expect(Date.now() - lockedAt).toBeGreaterThan(HOLD_MS / 2)
+			expect(await holder.exited).toBe(0)
+		} finally {
+			holder.kill()
+			await holder.exited
+		}
+	}
+
+	async function migrate() {
+		const exit = spyOn(process, 'exit').mockImplementation(code => {
+			throw new Error(`exit ${code}`)
+		})
+		try {
+			return await applyMigrations([{ binding: 'DB', database_name: 'app', database_id: 'app', migrations_dir: migrationsDir }], dataDir)
+		} finally {
+			exit.mockRestore()
+		}
+	}
+
+	test('applyMigrations waits before its first migration', async () => {
+		writeFileSync(join(migrationsDir, '0001.sql'), 'CREATE TABLE t (id INTEGER)')
+		await whileLocked('WAL', async () => expect(await migrate()).toBe(1))
+	})
+
+	test('applyMigrations waits inside a migration', async () => {
+		writeFileSync(join(migrationsDir, '0001.sql'), 'CREATE TABLE t (id INTEGER)')
+		await migrate()
+		writeFileSync(join(migrationsDir, '0002.sql'), 'INSERT INTO t VALUES (1)')
+		await whileLocked('WAL', async () => expect(await migrate()).toBe(1))
+		expect(await openD1Database(dataDir, 'app').prepare('SELECT id FROM t').first<number>('id')).toBe(1)
+	})
+
+	test('applyMigrations waits to switch the file to WAL', async () => {
+		writeFileSync(join(migrationsDir, '0001.sql'), 'CREATE TABLE t (id INTEGER)')
+		await whileLocked('DELETE', async () => expect(await migrate()).toBe(1))
+	})
+
+	test('openD1Database waits to switch the file to WAL', async () => {
+		await whileLocked('DELETE', async () => openD1Database(dataDir, 'app'))
+	})
+})
+
+test('a migration with broken SQL ends the command with exit code 1 and leaves nothing applied from its file', async () => {
+	const project = mkdtempSync(join(tmpdir(), 'd1-broken-'))
+	try {
+		mkdirSync(join(project, 'migrations'))
+		writeFileSync(
+			join(project, 'wrangler.json'),
+			JSON.stringify({ name: 'app', d1_databases: [{ binding: 'DB', database_name: 'app', database_id: 'app', migrations_dir: 'migrations' }] }),
+		)
+		writeFileSync(join(project, 'migrations/0001.sql'), 'CREATE TABLE kept (id INTEGER)')
+		writeFileSync(join(project, 'migrations/0002.sql'), 'CREATE TABLE dropped (id INTEGER); INSERT INTO missing VALUES (1);')
+		const command = Bun.spawn([process.execPath, resolve(import.meta.dir, '../src/cli.ts'), 'd1', 'migrations', 'apply'], {
+			cwd: project,
+			stdout: 'ignore',
+			stderr: 'pipe',
+		})
+		const stderr = await new Response(command.stderr).text()
+		expect(await command.exited).toBe(1)
+		expect(stderr).toContain('0002.sql: SQLiteError: no such table: missing')
+
+		const d1 = openD1Database(join(project, '.lopata'), 'app')
+		expect((await d1.prepare('SELECT name FROM d1_migrations').raw()).flat()).toEqual(['0001.sql'])
+		expect((await d1.prepare("SELECT name FROM sqlite_master WHERE name IN ('kept', 'dropped')").raw()).flat()).toEqual(['kept'])
+	} finally {
+		rmSync(project, { recursive: true, force: true })
+	}
 })

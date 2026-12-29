@@ -117,6 +117,8 @@ export async function applyMigrations(
 		}
 
 		const db = new Database(d1DatabasePath(dataDir, database_name), { create: true })
+		// First, because switching the file to WAL can meet another process's lock too.
+		db.run('PRAGMA busy_timeout=5000')
 		db.run('PRAGMA journal_mode=WAL')
 		db.run('PRAGMA foreign_keys = ON')
 
