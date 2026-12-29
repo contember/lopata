@@ -143,7 +143,7 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 		throw new Error(`Invalid value "${token}" in a cron expression: expected ${min} to ${max}`)
 	}
 
-	for (const part of field.split(',')) {
+	for (const [index, part] of field.split(',').entries()) {
 		// LW — last weekday of month (day-of-month field only)
 		if (fieldType === 'dayOfMonth' && part.toUpperCase() === 'LW') {
 			matchers.push((_value, date) => {
@@ -253,8 +253,8 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 			continue
 		}
 
-		// Single value; `*` in a list stands for the first value of the field, as in Cloudflare's parser
-		const val = part === '*' ? min : resolve(part)
+		// Single value; as in Cloudflare's parser, a `*` later in a list stands for the first value of the field
+		const val = part === '*' && index > 0 ? min : resolve(part)
 		matchers.push((value) => value === val)
 	}
 

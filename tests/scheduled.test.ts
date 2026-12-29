@@ -347,6 +347,7 @@ describe('Cloudflare weekdays and time zone', () => {
 		'0 0 * DEC-XYZ *',
 		'0 0 * 13 *',
 		'5x * * * *',
+		'*,5 * * * *',
 		'*/60 * * * *',
 		'0 */24 * * *',
 		'0 0 */31 * *',
@@ -384,7 +385,7 @@ describe('Cloudflare weekdays and time zone', () => {
 		expect([1, 14, 28].some(day => runs('0 0 L-30 * *', 2025, 2, day))).toBe(false)
 	})
 
-	test('* in a list stands for the first value of the field', () => {
+	test('* later in a list stands for the first value of the field', () => {
 		const cron = parseCron('5,* * * * *')
 		expect([0, 5, 10].map(minute => cronMatchesDate(cron, new Date(Date.UTC(2025, 0, 1, 0, minute))))).toEqual([true, true, false])
 	})
