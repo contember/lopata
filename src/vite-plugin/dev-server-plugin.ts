@@ -72,6 +72,7 @@ export function devServerPlugin(options: DevServerPluginOptions): Plugin {
 	let handleDashboardRequest: Function
 	let handleApiRequest: Function
 	let checkApiAccess: typeof import('../api/index.ts').checkApiAccess
+	let checkEndpointAccess: typeof import('../api/index.ts').checkEndpointAccess
 	let getTraceStore: Function
 	let handleS3ProxyRequest: typeof import('../s3/proxy.ts').handleS3ProxyRequest
 	let matchS3Path: typeof import('../s3/proxy.ts').matchS3Path
@@ -447,6 +448,7 @@ export function devServerPlugin(options: DevServerPluginOptions): Plugin {
 			handleDashboardRequest = dashboardMod.handleDashboardRequest
 			handleApiRequest = apiMod.handleApiRequest
 			checkApiAccess = apiMod.checkApiAccess
+			checkEndpointAccess = apiMod.checkEndpointAccess
 			getTraceStore = traceMod.getTraceStore
 			handleS3ProxyRequest = s3Mod.handleS3ProxyRequest
 			matchS3Path = s3Mod.matchS3Path
@@ -769,6 +771,12 @@ export function devServerPlugin(options: DevServerPluginOptions): Plugin {
 								res.end(String(err))
 							}
 						}
+						return
+					}
+
+					const refused = checkEndpointAccess(url.split('?')[0] ?? url, nodeHeaders(req))
+					if (refused) {
+						await writeResponse(refused, res)
 						return
 					}
 

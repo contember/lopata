@@ -3,7 +3,7 @@ import type { GenerationManager } from '../generation-manager'
 import type { LopataConfig } from '../lopata-config'
 import type { RouteDispatcher } from '../route-matcher'
 import type { WorkerRegistry } from '../worker-registry'
-import { type AcceptedHosts, refuseApiRequest } from './access'
+import { type AcceptedHosts, refuseApiRequest, refuseS3Request } from './access'
 import { dispatch } from './dispatch'
 import { handleR2Download, handleR2Upload } from './r2'
 import type { HandlerContext, HostRouteInfo } from './types'
@@ -41,9 +41,20 @@ export function setAcceptedHosts(hosts: AcceptedHosts): void {
 	acceptedHosts = hosts
 }
 
+function allAcceptedHosts(): AcceptedHosts {
+	return acceptedHosts === true || [...acceptedHosts, ...ctx.hostRoutes.map(route => route.pattern)]
+}
+
 /** The refusal of a request the API does not accept, or null. An upgrade of `/__api/traces/ws` has to ask by itself. */
 export function checkApiAccess(headers: Headers): Response | null {
-	return refuseApiRequest(headers, acceptedHosts === true || [...acceptedHosts, ...ctx.hostRoutes.map(route => route.pattern)])
+	return refuseApiRequest(headers, allAcceptedHosts())
+}
+
+/** The refusal of a request to a local endpoint outside `/__api`, or null when it is accepted or belongs to the worker. */
+export function checkEndpointAccess(pathname: string, headers: Headers): Response | null {
+	if (pathname.startsWith('/__s3/')) return refuseS3Request(headers, allAcceptedHosts())
+	if (pathname.startsWith('/cdn-cgi/handler/') || pathname.startsWith('/__artifacts/git/')) return checkApiAccess(headers)
+	return null
 }
 
 export function handleApiRequest(request: Request): Response | Promise<Response> {

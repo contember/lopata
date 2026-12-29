@@ -8,30 +8,70 @@ function parseUrl(url: string): URL | null {
 	return URL.canParse(url) ? new URL(url) : null
 }
 
+function isLocalName(hostname: string): boolean {
+	return hostname === 'localhost' || hostname.endsWith('.localhost')
+}
+
+function isIpAddress(hostname: string): boolean {
+	return isIP(hostname.replace(/^\[|\]$/g, '')) !== 0
+}
+
+/** How a container reaches this machine. `.internal` is reserved, so no page on the internet can have this host. */
+const CONTAINER_HOST = 'host.docker.internal'
+
 function isAcceptedHost(hostname: string, accepted: AcceptedHosts): boolean {
-	if (hostname === 'localhost' || hostname.endsWith('.localhost')) return true
-	if (isIP(hostname.replace(/^\[|\]$/g, '')) !== 0) return true
+	if (isLocalName(hostname) || hostname === CONTAINER_HOST) return true
+	if (isIpAddress(hostname)) return true
 	return accepted === true || accepted.some(pattern => matchHost(hostname, pattern.toLowerCase()))
 }
 
 /**
- * The dashboard API has no authentication, so it answers only on a known host, and to a browser only for a page of
- * that host. A client that is not a browser sends neither `Origin` nor `Sec-Fetch-Site`. Returns the refusal, or null.
+ * The dashboard API and the local endpoints that run handlers or read queues have no authentication, so they answer only
+ * on a known host, and to a browser only for a page of that host. A client that is not a browser sends neither `Origin`
+ * nor `Sec-Fetch-Site`. Returns the refusal, or null.
  */
 export function refuseApiRequest(headers: Headers, accepted: AcceptedHosts): Response | null {
 	const host = headers.get('host') ?? ''
-	const target = parseUrl(`http://${host}`)
-	if (!target || !isAcceptedHost(target.hostname, accepted)) {
-		return refusal(
-			`The dashboard API does not accept the host "${host}". Use localhost, *.localhost or an IP address, or add the host to "hosts" in lopata.config.ts, or to "server.allowedHosts" in the Vite config.`,
-		)
-	}
+	const refused = refuseHost(host, accepted)
+	if (refused) return refused
 
 	const origin = headers.get('origin')
 	const site = headers.get('sec-fetch-site')
 	const samePage = origin !== null ? isHostOf(origin, host) : site === null || site === 'same-origin' || site === 'none'
 	if (samePage) return null
-	return refusal('The dashboard API accepts requests only from pages of its own origin. A proxy in front of it has to forward the Host header.')
+	return refusal('This endpoint accepts requests only from pages of its own origin. A proxy in front of it has to forward the Host header.')
+}
+
+/**
+ * The S3 endpoint takes uploads from pages of a project on another port or host, as a bucket with CORS does, but not from
+ * a foreign site. Without `Origin` a page can only send a GET whose response it cannot read, e.g. an `<img>`.
+ */
+export function refuseS3Request(headers: Headers, accepted: AcceptedHosts): Response | null {
+	const host = headers.get('host') ?? ''
+	const refused = refuseHost(host, accepted)
+	if (refused) return refused
+
+	const origin = headers.get('origin')
+	if (origin === null || isProjectPage(origin, host, accepted)) return null
+	return refusal(
+		`The S3 endpoint does not accept requests from pages of "${origin}". Pages on localhost, *.localhost and the host of the endpoint may call it, on any port. Add another host to "hosts" in lopata.config.ts, or to "server.allowedHosts" in the Vite config.`,
+	)
+}
+
+function refuseHost(host: string, accepted: AcceptedHosts): Response | null {
+	const target = parseUrl(`http://${host}`)
+	if (target && isAcceptedHost(target.hostname, accepted)) return null
+	return refusal(
+		`Lopata does not accept the host "${host}" here. Use localhost, *.localhost or an IP address, or add the host to "hosts" in lopata.config.ts, or to "server.allowedHosts" in the Vite config.`,
+	)
+}
+
+/** Unlike the host of a request, an IP address says nothing about a page: a foreign site can have one too. */
+function isProjectPage(origin: string, host: string, accepted: AcceptedHosts): boolean {
+	const page = parseUrl(origin)?.hostname
+	if (!page) return false
+	if (page === parseUrl(`http://${host}`)?.hostname) return true
+	return isIpAddress(page) ? LOOPBACK.test(page) : isLocalName(page) || isAcceptedHost(page, accepted)
 }
 
 /** Only hosts are compared, `host` read with the protocol of the page: behind a TLS proxy the page is on https and this server on http. */
@@ -50,6 +90,6 @@ const LOOPBACK = /^(localhost|127\..+|\[?::1\]?)$/
 /** Warns when the server listens on more than the loopback interface. */
 export function warnIfReachable(hostname: string): void {
 	if (LOOPBACK.test(hostname)) return
-	console.warn('[lopata] WARNING: the dashboard API and the S3 endpoint at /__s3/<bucket> are UNAUTHENTICATED and reachable from the network.')
+	console.warn('[lopata] WARNING: the dashboard API, /__s3/<bucket> and /cdn-cgi/handler/* are UNAUTHENTICATED and reachable from the network.')
 	console.warn('[lopata]          Anyone on your network can read and change the local data of every binding.')
 }
