@@ -126,7 +126,9 @@ export function evaluateConditional(
 
 export function corsHeaders(origin: string | null): Headers {
 	const h = new Headers()
-	h.set('Access-Control-Allow-Origin', origin ?? '*')
+	// Not sent without an Origin: the browser cache could hand such a response to a page the endpoint refuses.
+	h.set('Vary', 'Origin')
+	if (origin !== null) h.set('Access-Control-Allow-Origin', origin)
 	h.set('Access-Control-Allow-Methods', 'GET, PUT, POST, HEAD, DELETE, OPTIONS')
 	h.set('Access-Control-Allow-Headers', '*')
 	h.set('Access-Control-Expose-Headers', '*')

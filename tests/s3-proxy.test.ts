@@ -47,10 +47,18 @@ test('matchS3Path: bucket + key', () => {
 // --- CORS + error handling ---
 
 test('OPTIONS preflight returns CORS headers', async () => {
-	const res = await handleS3Request(s3('OPTIONS', '/'), BUCKET, r2)
+	const res = await handleS3Request(s3('OPTIONS', '/', { headers: { Origin: 'http://localhost:3000' } }), BUCKET, r2)
 	expect(res.status).toBe(200)
-	expect(res.headers.get('access-control-allow-origin')).toBe('*')
+	expect(res.headers.get('access-control-allow-origin')).toBe('http://localhost:3000')
 	expect(res.headers.get('access-control-allow-methods')).toContain('PUT')
+})
+
+test('an object requested without an Origin is not readable from the cache by another page', async () => {
+	await r2.put('cached.txt', 'x')
+	const res = await handleS3Request(s3('GET', '/cached.txt'), BUCKET, r2)
+	expect(res.status).toBe(200)
+	expect(res.headers.get('access-control-allow-origin')).toBeNull()
+	expect(res.headers.get('vary')).toBe('Origin')
 })
 
 test('unknown bucket returns NoSuchBucket (404)', async () => {

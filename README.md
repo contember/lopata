@@ -389,6 +389,8 @@ The dashboard API under `/__api` has no authentication. It accepts requests on `
 
 The same rule covers `/cdn-cgi/handler/*` (cron, email and queue pull) and `/__artifacts/git/*`. Clients that are not browsers, such as `curl` or `git`, only need a known host; `host.docker.internal` and the host of `LOPATA_ARTIFACTS_BASE_URL` are known too. The S3 endpoint `/__s3/*` also takes requests from pages on another port and from pages on `localhost`, `*.localhost` and the configured hosts, so that a project can upload to it from the browser.
 
+One limit with `--host` or a proxy: on plain `http` hosts other than `localhost`, a browser does not say which site an `<img>` or a link comes from, so such a `GET` from a foreign page still gets through and can start a cron.
+
 ## Supported bindings
 
 | Binding              | Storage                         | Coverage    |

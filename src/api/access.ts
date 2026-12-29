@@ -1,8 +1,13 @@
 import { isIP } from 'node:net'
 import { matchHost } from '../route-matcher'
 
-/** Hosts the API accepts beside the local ones: patterns as in `hosts` of lopata.config.ts, or `true` for any. */
-export type AcceptedHosts = readonly string[] | true
+/** Hosts accepted beside the local ones. */
+export interface AcceptedHosts {
+	/** Patterns as in `hosts` of lopata.config.ts. */
+	patterns: readonly string[]
+	/** Requests may name any host. It says nothing about the pages that send them. */
+	any?: boolean
+}
 
 function parseUrl(url: string): URL | null {
 	return URL.canParse(url) ? new URL(url) : null
@@ -22,13 +27,17 @@ const CONTAINER_HOST = 'host.docker.internal'
 function isAcceptedHost(hostname: string, accepted: AcceptedHosts): boolean {
 	if (isLocalName(hostname) || hostname === CONTAINER_HOST) return true
 	if (isIpAddress(hostname)) return true
-	return accepted === true || accepted.some(pattern => matchHost(hostname, pattern.toLowerCase()))
+	return accepted.any === true || isConfiguredHost(hostname, accepted)
+}
+
+function isConfiguredHost(hostname: string, accepted: AcceptedHosts): boolean {
+	return accepted.patterns.some(pattern => matchHost(hostname, pattern.toLowerCase()))
 }
 
 /**
  * The dashboard API and the local endpoints that run handlers or read queues have no authentication, so they answer only
  * on a known host, and to a browser only for a page of that host. A client that is not a browser sends neither `Origin`
- * nor `Sec-Fetch-Site`. Returns the refusal, or null.
+ * nor `Sec-Fetch-Site`; nor does a browser for an `<img>` on a plain http host that is not local. Returns the refusal, or null.
  */
 export function refuseApiRequest(headers: Headers, accepted: AcceptedHosts): Response | null {
 	const host = headers.get('host') ?? ''
@@ -44,7 +53,7 @@ export function refuseApiRequest(headers: Headers, accepted: AcceptedHosts): Res
 
 /**
  * The S3 endpoint takes uploads from pages of a project on another port or host, as a bucket with CORS does, but not from
- * a foreign site. Without `Origin` a page can only send a GET whose response it cannot read, e.g. an `<img>`.
+ * a foreign site. Without `Origin` a page can only send a GET, e.g. an `<img>`; no CORS header then lets it read the response.
  */
 export function refuseS3Request(headers: Headers, accepted: AcceptedHosts): Response | null {
 	const host = headers.get('host') ?? ''
@@ -71,7 +80,7 @@ function isProjectPage(origin: string, host: string, accepted: AcceptedHosts): b
 	const page = parseUrl(origin)?.hostname
 	if (!page) return false
 	if (page === parseUrl(`http://${host}`)?.hostname) return true
-	return isIpAddress(page) ? LOOPBACK.test(page) : isLocalName(page) || isAcceptedHost(page, accepted)
+	return (isIpAddress(page) && LOOPBACK.test(page)) || isLocalName(page) || isConfiguredHost(page, accepted)
 }
 
 /** Only hosts are compared, `host` read with the protocol of the page: behind a TLS proxy the page is on https and this server on http. */

@@ -34,7 +34,7 @@ export function setHostRoutes(routes: HostRouteInfo[]): void {
 	ctx.hostRoutes = routes
 }
 
-let acceptedHosts: AcceptedHosts = []
+let acceptedHosts: AcceptedHosts = { patterns: [] }
 
 /** Hosts the API accepts beside the local ones and those of `setHostRoutes`. */
 export function setAcceptedHosts(hosts: AcceptedHosts): void {
@@ -42,7 +42,7 @@ export function setAcceptedHosts(hosts: AcceptedHosts): void {
 }
 
 function allAcceptedHosts(): AcceptedHosts {
-	return acceptedHosts === true || [...acceptedHosts, ...ctx.hostRoutes.map(route => route.pattern)]
+	return { ...acceptedHosts, patterns: [...acceptedHosts.patterns, ...ctx.hostRoutes.map(route => route.pattern)] }
 }
 
 /** The refusal of a request the API does not accept, or null. An upgrade of `/__api/traces/ws` has to ask by itself. */

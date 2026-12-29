@@ -164,7 +164,7 @@ describe('lopata dev', () => {
 	beforeAll(async () => {
 		writeFileSync(join(dir, 'index.ts'), 'export default { fetch: () => new Response("ok") }')
 		writeFileSync(join(dir, 'wrangler.jsonc'), JSON.stringify({ name: 'app', main: 'index.ts', compatibility_date: '2026-02-24' }))
-		writeFileSync(join(dir, 'lopata.config.ts'), "export default { main: './wrangler.jsonc', hosts: ['*.Example.test'] }")
+		writeFileSync(join(dir, 'lopata.config.ts'), "export default { main: './wrangler.jsonc', hosts: ['*.Example.test', '192.168.1.30'] }")
 		const env = { ...process.env, LOPATA_ARTIFACTS_BASE_URL: 'http://artifacts.example.org/__artifacts/git' }
 		proc = Bun.spawn(['bun', CLI_PATH, 'dev', '--host', '--port', String(CLI_PORT)], { cwd: dir, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
 		for (const stream of [proc.stdout, proc.stderr]) {
@@ -186,6 +186,11 @@ describe('lopata dev', () => {
 		{ method: 'POST', path: '/cdn-cgi/handler/queues/jobs/messages/ack', body: '{"acks":[]}' },
 		{ method: 'GET', path: '/__artifacts/git/no-such-repo.git/info/refs?service=git-upload-pack' },
 	])
+
+	test('the S3 endpoint accepts a page on a configured IP address', async () => {
+		const res = await fetch(`http://localhost:${CLI_PORT}/__s3/NO_SUCH_BUCKET/key`, { method: 'PUT', headers: { Origin: 'http://192.168.1.30:3000' } })
+		expect(res.status).toBe(404)
+	})
 
 	test.each(['host.docker.internal', 'artifacts.example.org'])('a container calls through %s', async (host) => {
 		const res = await fetch(`http://localhost:${CLI_PORT}/__artifacts/git/no-such-repo.git/info/refs`, { headers: { Host: `${host}:${CLI_PORT}` } })

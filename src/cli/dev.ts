@@ -370,7 +370,7 @@ export async function run(ctx: CliContext, args: string[]) {
 	const port = earlyPort
 	const hostname = earlyHost
 	// Containers may clone Artifacts repos through a configured host name.
-	setAcceptedHosts([hostname, ...URL.canParse(baseUrls.artifacts) ? [new URL(baseUrls.artifacts).hostname] : []])
+	setAcceptedHosts({ patterns: [hostname, ...URL.canParse(baseUrls.artifacts) ? [new URL(baseUrls.artifacts).hostname] : []] })
 
 	const server = Bun.serve({
 		port,

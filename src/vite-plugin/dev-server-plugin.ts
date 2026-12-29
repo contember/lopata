@@ -516,7 +516,10 @@ export function devServerPlugin(options: DevServerPluginOptions): Plugin {
 			// 3. Set up API context
 			apiMod.setDashboardConfig(config)
 			const { allowedHosts, host } = server.config.server
-			apiMod.setAcceptedHosts(allowedHosts === true || [...options.hosts ?? [], ...(allowedHosts ?? []).flatMap(viteHostPatterns)])
+			apiMod.setAcceptedHosts({
+				any: allowedHosts === true,
+				patterns: [...options.hosts ?? [], ...(allowedHosts === true ? [] : allowedHosts ?? []).flatMap(viteHostPatterns)],
+			})
 			if (host) warnIfReachable(host === true ? '0.0.0.0' : host)
 
 			// 3b. Create generation tracking adapter for dashboard
@@ -1275,6 +1278,11 @@ function nodeHeaders(req: IncomingMessage): Headers {
 	const headers = new Headers()
 	for (const [key, value] of Object.entries(req.headers)) {
 		if (value === undefined) continue
+		if (key.startsWith(':')) {
+			// HTTP/2 pseudo-headers; the authority is what HTTP/1.1 calls the host.
+			if (key === ':authority' && typeof value === 'string') headers.set('host', value)
+			continue
+		}
 		if (Array.isArray(value)) {
 			for (const v of value) headers.append(key, v)
 		} else {
@@ -1286,9 +1294,9 @@ function nodeHeaders(req: IncomingMessage): Headers {
 
 function nodeReqToRequest(req: IncomingMessage): Request {
 	const protocol = 'http'
-	const host = req.headers.host ?? 'localhost'
-	const url = `${protocol}://${host}${req.url}`
 	const headers = nodeHeaders(req)
+	const host = headers.get('host') ?? 'localhost'
+	const url = `${protocol}://${host}${req.url}`
 
 	const method = req.method ?? 'GET'
 	const hasBody = method !== 'GET' && method !== 'HEAD'
