@@ -373,10 +373,10 @@ export function d1DatabaseNameFromFile(fileName: string): string | null {
 export function openD1Database(dataDir: string, databaseName: string): LocalD1Database {
 	mkdirSync(join(dataDir, 'd1'), { recursive: true })
 	const db = new Database(d1DatabasePath(dataDir, databaseName), { create: true })
-	db.run('PRAGMA journal_mode=WAL')
-	// The in-process lock above only covers one connection. `openD1Database` is called separately
-	// from env, worker threads, DO workers and the CLI, so several connections hit the same file;
-	// without a timeout the loser of a write race fails instantly with `database is locked`.
+	// Env, worker threads, DO workers and the CLI each open their own connection to the same file. Without a timeout
+	// the loser of a write race fails instantly with `database is locked`. It goes before journal_mode, because
+	// switching the file to WAL can meet another connection's lock too.
 	db.run('PRAGMA busy_timeout=5000')
+	db.run('PRAGMA journal_mode=WAL')
 	return new LocalD1Database(db)
 }
