@@ -1,5 +1,5 @@
 import type { TCPSocketListener } from 'bun'
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { connect, connectThroughPort, parseSocketAddress, serveConnection, type Socket } from '../src/bindings/sockets'
 
 const encoder = new TextEncoder()
@@ -82,10 +82,12 @@ describe('connect() from cloudflare:sockets', () => {
 		await expect(socket.writable.getWriter().write(encoder.encode('x'))).rejects.toThrow(PROXY_FAILED)
 	})
 
-	test('a refused connection on port 80 or 443 suggests fetch()', async () => {
-		// Nothing listens on the loopback alias 127.0.0.2.
-		const socket = connect({ hostname: '127.0.0.2', port: 443 })
+	test.each([80, 443])('a refused connection on port %i suggests fetch()', async (port) => {
+		// Not a real connection: any loopback address may have a listener on these ports, some CI runners do on 127.0.0.2:443.
+		using dial = spyOn(Bun, 'connect').mockRejectedValue(new Error('Failed to connect'))
+		const socket = connect({ hostname: '127.0.0.1', port })
 		await expect(socket.opened).rejects.toThrow(`${PROXY_FAILED}. It looks like you might be trying to connect to a HTTP-based service`)
+		expect(dial).toHaveBeenCalledTimes(1)
 	})
 
 	test('closes its own side when the peer finishes, unless allowHalfOpen', async () => {
