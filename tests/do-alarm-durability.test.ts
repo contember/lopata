@@ -356,8 +356,10 @@ describe('alarms', () => {
 
 describe('an alarm of an object in its own thread, due while a second process holds the write lock', () => {
 	let namespace: DurableObjectNamespaceImpl
+	let release: () => Promise<void>
 
 	beforeEach(() => {
+		release = async () => {}
 		// Shorter than the 5 seconds of `lopata dev`: the wait blocks this thread, and it has to run out.
 		db.run('PRAGMA busy_timeout=100')
 		const factory = new WorkerExecutorFactory()
@@ -368,16 +370,20 @@ describe('an alarm of an object in its own thread, due while a second process ho
 		namespace = new DurableObjectNamespaceImpl(db, 'AlarmLock', dir, { evictionTimeoutMs: 0 }, factory)
 	})
 
-	afterEach(() => namespace.destroy({ force: true }))
+	afterEach(async () => {
+		await release()
+		namespace.destroy({ force: true })
+	})
 
-	/** Stores an alarm due at `time` and starts the namespace, which restores it. */
-	async function start(time: number) {
+	/** Stores an alarm due at `time`; `start()` starts the namespace, which restores it. */
+	async function storeAlarm(time: number) {
 		const id = namespace.idFromName('a')
 		const storage = new SqliteDurableObjectStorage(db, 'AlarmLock', id.toString())
 		await storage.setAlarm(time)
-		namespace._setExternalClass('AlarmLock', {})
 		return {
 			storage,
+			start: () => namespace._setExternalClass('AlarmLock', {}),
+			trigger: () => namespace.triggerAlarm(id.toString()),
 			events: async (): Promise<unknown[]> => {
 				const events: unknown = Reflect.get(namespace.get(id), 'events')
 				if (typeof events !== 'function') throw new Error('Missing RPC method')
@@ -388,18 +394,18 @@ describe('an alarm of an object in its own thread, due while a second process ho
 		}
 	}
 
-	/** Takes the write lock in another process; returns the function that releases it. */
-	async function lockFromSecondProcess(): Promise<() => Promise<void>> {
+	/** Takes the write lock in another process, until `release()`. */
+	async function lockFromSecondProcess(): Promise<void> {
 		const holder = Bun.spawn([process.execPath, join(import.meta.dir, 'fixtures/hold-sqlite-lock.ts'), join(dir, 'data.sqlite')], {
 			stdin: 'pipe',
 			stdout: 'pipe',
 		})
-		const { value } = await holder.stdout.getReader().read()
-		expect(new TextDecoder().decode(value)).toBe('locked\n')
-		return async () => {
+		release = async () => {
 			await holder.stdin.end()
 			expect(await holder.exited).toBe(0)
 		}
+		const { value } = await holder.stdout.getReader().read()
+		expect(new TextDecoder().decode(value)).toBe('locked\n')
 	}
 
 	async function waitForEvent(events: () => Promise<unknown[]>, event: string): Promise<void> {
@@ -411,10 +417,11 @@ describe('an alarm of an object in its own thread, due while a second process ho
 	}
 
 	test('runs once, after the lock is gone, when the object is not loaded', async () => {
-		const due = Date.now() + 1000
-		const object = await start(due)
-		const release = await lockFromSecondProcess()
-		await Bun.sleep(Math.max(0, due - Date.now()) + 300)
+		const due = Date.now()
+		const object = await storeAlarm(due)
+		await lockFromSecondProcess()
+		object.start()
+		await Bun.sleep(300)
 		expect(await object.storage.getAlarm()).toBe(due)
 		await release()
 		// Asking for the events would load the object, so watch the database first.
@@ -426,11 +433,14 @@ describe('an alarm of an object in its own thread, due while a second process ho
 	}, 20_000)
 
 	test('is retried when its handler failed on the lock', async () => {
-		const object = await start(Date.now() + 1000)
+		const object = await storeAlarm(Date.now() + 60_000)
+		object.start()
 		expect(await object.events()).toEqual([])
-		const release = await lockFromSecondProcess()
+		await lockFromSecondProcess()
+		const firstAttempt = object.trigger()
 		await waitForEvent(object.events, 'locked 0')
 		await release()
+		await firstAttempt
 		await waitForEvent(object.events, 'done 1')
 		await Bun.sleep(100)
 		expect(await object.events()).toEqual(['start 0', 'locked 0', 'start 1', 'done 1'])
