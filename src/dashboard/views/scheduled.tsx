@@ -50,7 +50,7 @@ function ScheduledList() {
 							headers={['Cron Expression', 'Schedule', ...(triggers.some(t => t.workerName) ? ['Worker'] : []), '']}
 							rows={triggers.map(t => {
 								const row = [
-									<span class="font-mono text-xs font-medium">{t.expression}</span>,
+									<span class="font-mono text-xs font-medium whitespace-nowrap">{t.expression}</span>,
 									t.error === null
 										? <span class="text-sm text-text-secondary">{t.description}</span>
 										: <span class="text-sm text-red-500">{t.error}</span>,
