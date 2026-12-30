@@ -12,11 +12,12 @@ describe('parseCron', () => {
 	})
 
 	test('parses specific values', () => {
-		const cron = parseCron('5 14 1 6 3')
-		// June 1 2025 is a Sunday (day 1), not Tuesday (day 3)
-		expect(cronMatchesDate(cron, new Date(Date.UTC(2025, 5, 1, 14, 5)))).toBe(false)
-		// June 3 2025 is a Tuesday
-		expect(cronMatchesDate(cron, new Date(Date.UTC(2025, 5, 3, 14, 5)))).toBe(false) // day is 3, not 1
+		const cron = parseCron('5 14 1 6 *')
+		expect(cronMatchesDate(cron, new Date(Date.UTC(2025, 5, 1, 14, 5)))).toBe(true)
+		expect(cronMatchesDate(cron, new Date(Date.UTC(2025, 5, 1, 14, 6)))).toBe(false)
+		expect(cronMatchesDate(cron, new Date(Date.UTC(2025, 5, 1, 15, 5)))).toBe(false)
+		expect(cronMatchesDate(cron, new Date(Date.UTC(2025, 5, 2, 14, 5)))).toBe(false)
+		expect(cronMatchesDate(cron, new Date(Date.UTC(2025, 6, 1, 14, 5)))).toBe(false)
 	})
 
 	test('parses ranges', () => {
@@ -325,19 +326,109 @@ describe('Cloudflare weekdays and time zone', () => {
 		expect(daysOf('MON-FRI')).toEqual([1, 2, 3, 4, 5])
 	})
 
+	test('a range whose end comes before its start wraps around', () => {
+		expect(daysOf('SAT-SUN')).toEqual([0, 6])
+		expect(daysOf('FRI-MON')).toEqual([0, 1, 5, 6])
+		expect(daysOf('6-2/2')).toEqual([0, 5])
+		const at = (cron: string, date: number) => cronMatchesDate(parseCron(cron), new Date(date))
+		expect(at('0 22-2 * * *', Date.UTC(2025, 0, 1, 23))).toBe(true)
+		expect(at('0 22-2 * * *', Date.UTC(2025, 0, 1, 1))).toBe(true)
+		expect(at('0 22-2 * * *', Date.UTC(2025, 0, 1, 12))).toBe(false)
+		expect(at('0 0 1 NOV-FEB *', Date.UTC(2025, 0, 1))).toBe(true)
+		expect(at('0 0 1 NOV-FEB *', Date.UTC(2025, 5, 1))).toBe(false)
+	})
+
+	test.each([
+		'60 * * * *',
+		'0 24-2 * * *',
+		'0 0 32 * MON',
+		'0 0 0 * *',
+		'0 0 32W * *',
+		'0 0 * DEC-XYZ *',
+		'0 0 * 13 *',
+		'5x * * * *',
+		'*,5 * * * *',
+		'*/60 * * * *',
+		'0 */24 * * *',
+		'0 0 */31 * *',
+		'0 0 * * MON#6',
+		'0 0 L-31 * *',
+		'1-99/2 * * * *',
+		'0 0 * * MON-',
+	])(
+		'%s is refused',
+		(cron) => {
+			expect(() => parseCron(cron)).toThrow(/Invalid/)
+		},
+	)
+
+	test('a day of month and a day of week together match either of them', () => {
+		/** Days of June 2025 on which `cron` runs at noon; the 1st is a Sunday. */
+		const juneDays = (cron: string) =>
+			Array.from({ length: 30 }, (_, i) => i + 1).filter(day => cronMatchesDate(parseCron(cron), new Date(Date.UTC(2025, 5, day, 12))))
+		expect(juneDays('0 12 13 * MON')).toEqual([2, 9, 13, 16, 23, 30])
+		expect(juneDays('0 12 L * SUN#1')).toEqual([1, 30])
+		expect(juneDays('0 12 13 * *')).toEqual([13])
+		expect(juneDays('0 12 * * MON')).toEqual([2, 9, 16, 23, 30])
+		expect(juneDays('0 12 13 JAN MON')).toEqual([])
+	})
+
+	test('L-n in day-of-month counts back from the last day, L-nW and nW take the nearest weekday', () => {
+		const runs = (cron: string, year: number, month: number, day: number) => cronMatchesDate(parseCron(cron), new Date(Date.UTC(year, month - 1, day)))
+		expect(runs('0 0 L-3 * *', 2025, 2, 25)).toBe(true)
+		expect(runs('0 0 L-3 * *', 2025, 2, 28)).toBe(false)
+		expect(runs('0 0 L-1W * *', 2025, 5, 30)).toBe(true)
+		expect(runs('0 0 L-1W * *', 2021, 5, 31)).toBe(true)
+		expect(runs('0 0 L-1W * *', 2020, 5, 29)).toBe(true)
+		expect(runs('0 0 31W * *', 2025, 3, 31)).toBe(true)
+		expect(runs('0 0 31W * *', 2025, 4, 30)).toBe(false)
+		expect([1, 14, 28].some(day => runs('0 0 L-30 * *', 2025, 2, day))).toBe(false)
+	})
+
+	test('* later in a list stands for the first value of the field', () => {
+		const cron = parseCron('5,* * * * *')
+		expect([0, 5, 10].map(minute => cronMatchesDate(cron, new Date(Date.UTC(2025, 0, 1, 0, minute))))).toEqual([true, true, false])
+	})
+
 	test.each(['0', '0-4', '1,0', '0-6/2', '0L', '0#1', '8'])('day of week %s is refused with an explanation', (dayOfWeek) => {
 		expect(() => parseCron(`0 12 * * ${dayOfWeek}`)).toThrow(/Cloudflare counts weekdays from 1 = Sunday to 7 = Saturday.*SUN/)
 	})
 
-	test('the dashboard describes the same days', () => {
-		const crons = ['0 2 * * 1', '0 2 * * 2-6', '0 2 * * 1,7']
+	/** What the dashboard says about each expression. */
+	const describeCrons = (crons: string[]) => {
 		const config = { name: 'app', main: 'index.ts', triggers: { crons } }
 		const ctx = { config, manager: null, registry: null, lopataConfig: null, routeDispatcher: null, hostRoutes: [] }
-		expect(handlers['scheduled.listTriggers']({}, ctx).map(t => t.description)).toEqual([
-			'At 02:00 on Sunday',
-			'At 02:00 on weekdays',
-			'At 02:00 on weekends',
+		return handlers['scheduled.listTriggers']({}, ctx)
+	}
+
+	test('the dashboard describes the same days', () => {
+		expect(describeCrons(['0 2 * * 1', '0 2 * * 2-6', '0 2 * * 1,7', '0 2 * * SAT-SUN', '0 2 13 * MON', '@daily']).map(t => t.description)).toEqual([
+			'At 02:00 UTC on Sunday',
+			'At 02:00 UTC on weekdays',
+			'At 02:00 UTC on weekends',
+			'At 02:00 UTC on weekends',
+			'At 02:00 UTC on day 13 of the month or on Monday',
+			'Every day at midnight UTC',
 		])
+	})
+
+	test('the dashboard names every constraint of a schedule with a step', () => {
+		const crons = ['*/15 * * * *', '*/15 9 13 * MON', '*/5 * * * SUN', '0 */2 * * *', '0 */2 * JAN *', '0,30 9-17 * * *']
+		expect(describeCrons(crons).map(t => t.description)).toEqual([
+			'Every 15 minutes',
+			'Every 15 minutes of hour 9 UTC on day 13 of the month or on Monday',
+			'Every 5 minutes on Sunday',
+			'Every 2 hours',
+			'Every 2 hours in JAN',
+			'At minute 0,30 of hour 9-17 UTC',
+		])
+	})
+
+	test('the dashboard says why an expression never runs', () => {
+		const [zero, fields, valid] = describeCrons(['0 2 * * 0', '0 2 * *', '0 2 * * SUN'])
+		expect(zero?.error).toMatch(/Cloudflare counts weekdays from 1 = Sunday/)
+		expect(fields?.error).toMatch(/expected 5 fields/)
+		expect(valid?.error).toBeNull()
 	})
 
 	test('a schedule runs in UTC whatever the time zone of the machine', () => {

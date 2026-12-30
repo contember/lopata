@@ -72,6 +72,7 @@ export function devServerPlugin(options: DevServerPluginOptions): Plugin {
 	let handleDashboardRequest: Function
 	let handleApiRequest: Function
 	let checkApiAccess: typeof import('../api/index.ts').checkApiAccess
+	let checkEndpointAccess: typeof import('../api/index.ts').checkEndpointAccess
 	let getTraceStore: Function
 	let handleS3ProxyRequest: typeof import('../s3/proxy.ts').handleS3ProxyRequest
 	let matchS3Path: typeof import('../s3/proxy.ts').matchS3Path
@@ -382,7 +383,7 @@ export function devServerPlugin(options: DevServerPluginOptions): Plugin {
 	function resolveAuxWorker(req: IncomingMessage, url: string): { manager: RoutableManager; workerName: string } | null {
 		if (!routeDispatcher) return null
 		const parsedUrl = new URL(url, 'http://localhost')
-		const hostname = extractHostname(req.headers.host ?? '')
+		const hostname = extractHostname(nodeHeaders(req).get('host') ?? '')
 		const targetManager = routeDispatcher.resolve(parsedUrl.pathname, hostname)
 		if (!routeDispatcher.isFallback(targetManager)) {
 			return { manager: targetManager, workerName: (targetManager as any).config?.name ?? 'aux' }
@@ -447,6 +448,7 @@ export function devServerPlugin(options: DevServerPluginOptions): Plugin {
 			handleDashboardRequest = dashboardMod.handleDashboardRequest
 			handleApiRequest = apiMod.handleApiRequest
 			checkApiAccess = apiMod.checkApiAccess
+			checkEndpointAccess = apiMod.checkEndpointAccess
 			getTraceStore = traceMod.getTraceStore
 			handleS3ProxyRequest = s3Mod.handleS3ProxyRequest
 			matchS3Path = s3Mod.matchS3Path
@@ -514,7 +516,10 @@ export function devServerPlugin(options: DevServerPluginOptions): Plugin {
 			// 3. Set up API context
 			apiMod.setDashboardConfig(config)
 			const { allowedHosts, host } = server.config.server
-			apiMod.setAcceptedHosts(allowedHosts === true || [...options.hosts ?? [], ...(allowedHosts ?? []).flatMap(viteHostPatterns)])
+			apiMod.setAcceptedHosts({
+				any: allowedHosts === true,
+				patterns: [...options.hosts ?? [], ...(allowedHosts === true ? [] : allowedHosts ?? []).flatMap(viteHostPatterns)],
+			})
 			if (host) warnIfReachable(host === true ? '0.0.0.0' : host)
 
 			// 3b. Create generation tracking adapter for dashboard
@@ -769,6 +774,12 @@ export function devServerPlugin(options: DevServerPluginOptions): Plugin {
 								res.end(String(err))
 							}
 						}
+						return
+					}
+
+					const refused = checkEndpointAccess(url.split('?')[0] ?? url, nodeHeaders(req))
+					if (refused) {
+						await writeResponse(refused, res)
 						return
 					}
 
@@ -1267,6 +1278,11 @@ function nodeHeaders(req: IncomingMessage): Headers {
 	const headers = new Headers()
 	for (const [key, value] of Object.entries(req.headers)) {
 		if (value === undefined) continue
+		if (key.startsWith(':')) {
+			// HTTP/2 pseudo-headers; the authority is what HTTP/1.1 calls the host.
+			if (key === ':authority' && typeof value === 'string') headers.set('host', value)
+			continue
+		}
 		if (Array.isArray(value)) {
 			for (const v of value) headers.append(key, v)
 		} else {
@@ -1278,9 +1294,9 @@ function nodeHeaders(req: IncomingMessage): Headers {
 
 function nodeReqToRequest(req: IncomingMessage): Request {
 	const protocol = 'http'
-	const host = req.headers.host ?? 'localhost'
-	const url = `${protocol}://${host}${req.url}`
 	const headers = nodeHeaders(req)
+	const host = headers.get('host') ?? 'localhost'
+	const url = `${protocol}://${host}${req.url}`
 
 	const method = req.method ?? 'GET'
 	const hasBody = method !== 'GET' && method !== 'HEAD'

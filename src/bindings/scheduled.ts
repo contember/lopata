@@ -12,6 +12,8 @@ type CronFieldMatcher = (value: number, date: Date) => boolean
 
 interface CronField {
 	match: CronFieldMatcher
+	/** The field is `*`: it does not restrict the date. */
+	any: boolean
 }
 
 interface ParsedCron {
@@ -59,16 +61,13 @@ const SPECIAL_CRONS: Record<string, string> = {
 	'@annually': '0 0 1 1 *',
 }
 
-function resolveToken(token: string, names: Record<string, number> | null): number {
-	if (names) {
-		const upper = token.toUpperCase()
-		if (upper in names) return names[upper]!
-	}
-	return parseInt(token, 10)
+/** The number a token stands for; NaN when it is neither a name nor a number. */
+function tokenValue(token: string, names: Record<string, number> | null): number {
+	return names?.[token.toUpperCase()] ?? (/^\d+$/.test(token) ? Number(token) : NaN)
 }
 
 function resolveWeekday(token: string): number {
-	const day = resolveToken(token, DAY_NAMES)
+	const day = tokenValue(token, DAY_NAMES)
 	if (day >= 1 && day <= 7) return day
 	throw new Error(
 		`Invalid day of week "${token}" in a cron expression: Cloudflare counts weekdays from 1 = Sunday to 7 = Saturday and refuses 0. Names such as SUN or MON-FRI avoid the numbering.`,
@@ -85,10 +84,10 @@ function dayOfWeekFor(year: number, month: number, day: number): number {
 	return new Date(Date.UTC(year, month - 1, day)).getUTCDay() + 1
 }
 
-/** Find nearest weekday to the given day in the given month */
-function nearestWeekday(year: number, month: number, day: number): number {
+/** Find nearest weekday to the given day in the given month; null when the month has no such day */
+function nearestWeekday(year: number, month: number, day: number): number | null {
 	const lastDay = lastDayOfMonth(year, month)
-	day = Math.min(day, lastDay)
+	if (day > lastDay) return null
 	const dow = dayOfWeekFor(year, month, day)
 	if (dow >= 2 && dow <= 6) return day // already weekday
 	if (dow === 7) {
@@ -121,18 +120,30 @@ function lastWeekdayOfMonth(year: number, month: number, weekday: number): numbe
 	return lastDay // should never reach here
 }
 
+/** The values from `start` to `end`. Like Cloudflare's parser, a range that ends before its start wraps around: SAT-SUN, 22-2. */
+function rangeValues(start: number, end: number, min: number, max: number): number[] {
+	const values: number[] = []
+	for (let i = start; i <= (start <= end ? end : max); i++) values.push(i)
+	if (start > end) { for (let i = min; i <= end; i++) values.push(i) }
+	return values
+}
+
 type FieldType = 'minute' | 'hour' | 'dayOfMonth' | 'month' | 'dayOfWeek'
 
 function parseField(field: string, min: number, max: number, fieldType: FieldType, names: Record<string, number> | null = null): CronField {
 	if (field === '*') {
-		return { match: () => true }
+		return { match: () => true, any: true }
 	}
 
 	// Collect matchers for each comma-separated part
 	const matchers: CronFieldMatcher[] = []
-	const resolve = fieldType === 'dayOfWeek' ? resolveWeekday : (token: string) => resolveToken(token, names)
+	const resolve = fieldType === 'dayOfWeek' ? resolveWeekday : (token: string) => {
+		const value = tokenValue(token, names)
+		if (value >= min && value <= max) return value
+		throw new Error(`Invalid value "${token}" in a cron expression: expected ${min} to ${max}`)
+	}
 
-	for (const part of field.split(',')) {
+	for (const [index, part] of field.split(',').entries()) {
 		// LW — last weekday of month (day-of-month field only)
 		if (fieldType === 'dayOfMonth' && part.toUpperCase() === 'LW') {
 			matchers.push((_value, date) => {
@@ -157,11 +168,28 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 			continue
 		}
 
+		// L-3 and L-3W in day-of-month — that many days before the last one, or the weekday nearest to it
+		if (fieldType === 'dayOfMonth') {
+			const offsetMatch = part.match(/^L-(\d+)(W?)$/i)
+			if (offsetMatch) {
+				const offset = Number(offsetMatch[1])
+				if (offset < 1 || offset > 30) throw new Error(`Invalid offset "${part}" in a cron expression: expected 1 to 30`)
+				matchers.push((_value, date) => {
+					const year = date.getUTCFullYear()
+					const month = date.getUTCMonth() + 1
+					const target = lastDayOfMonth(year, month) - offset
+					if (target < 1) return false
+					return date.getUTCDate() === (offsetMatch[2] ? nearestWeekday(year, month, target) : target)
+				})
+				continue
+			}
+		}
+
 		// W in day-of-month — nearest weekday (e.g. 15W)
 		if (fieldType === 'dayOfMonth') {
 			const wMatch = part.match(/^(\d+)W$/i)
 			if (wMatch) {
-				const targetDay = parseInt(wMatch[1]!, 10)
+				const targetDay = resolve(wMatch[1]!)
 				matchers.push((_value, date) => {
 					return date.getUTCDate() === nearestWeekday(date.getUTCFullYear(), date.getUTCMonth() + 1, targetDay)
 				})
@@ -175,6 +203,7 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 			if (hashMatch) {
 				const weekday = resolve(hashMatch[1]!)
 				const n = parseInt(hashMatch[2]!, 10)
+				if (n < 1 || n > 5) throw new Error(`Invalid occurrence "${part}" in a cron expression: expected #1 to #5`)
 				matchers.push((_value, date) => {
 					const nth = nthWeekdayOfMonth(date.getUTCFullYear(), date.getUTCMonth() + 1, weekday, n)
 					return nth !== null && date.getUTCDate() === nth
@@ -206,13 +235,10 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 		const stepMatch = part.match(/^(?:\*|([a-zA-Z0-9]+)(?:-([a-zA-Z0-9]+))?)\/(\d+)$/)
 		if (stepMatch) {
 			const step = parseInt(stepMatch[3]!, 10)
-			if (step === 0) throw new Error(`Invalid step "${part}" in a cron expression: it must be at least 1`)
+			if (step < 1 || step > max - min) throw new Error(`Invalid step "${part}" in a cron expression: expected 1 to ${max - min}`)
 			const start = stepMatch[1] === undefined ? min : resolve(stepMatch[1])
 			const end = stepMatch[2] === undefined ? max : resolve(stepMatch[2])
-			const values: number[] = []
-			for (let i = start; i <= end; i += step) {
-				values.push(i)
-			}
+			const values = rangeValues(start, end, min, max).filter((_, i) => i % step === 0)
 			matchers.push((value) => values.includes(value))
 			continue
 		}
@@ -222,21 +248,19 @@ function parseField(field: string, min: number, max: number, fieldType: FieldTyp
 		if (rangeMatch) {
 			const start = resolve(rangeMatch[1]!)
 			const end = resolve(rangeMatch[2]!)
-			const values: number[] = []
-			for (let i = start; i <= end; i++) {
-				values.push(i)
-			}
+			const values = rangeValues(start, end, min, max)
 			matchers.push((value) => values.includes(value))
 			continue
 		}
 
-		// Single value
-		const val = resolve(part)
+		// Single value; as in Cloudflare's parser, a `*` later in a list stands for the first value of the field
+		const val = part === '*' && index > 0 ? min : resolve(part)
 		matchers.push((value) => value === val)
 	}
 
 	return {
 		match: (value, date) => matchers.some(m => m(value, date)),
+		any: false,
 	}
 }
 
@@ -271,10 +295,16 @@ export function cronMatchesDate(cron: ParsedCron, date: Date): boolean {
 	return (
 		cron.minute.match(date.getUTCMinutes(), date)
 		&& cron.hour.match(date.getUTCHours(), date)
-		&& cron.dayOfMonth.match(date.getUTCDate(), date)
 		&& cron.month.match(date.getUTCMonth() + 1, date)
-		&& cron.dayOfWeek.match(date.getUTCDay() + 1, date)
+		&& dayMatches(cron, date)
 	)
+}
+
+/** As in Cloudflare's parser, a day of month and a day of week given together match a day that fits either of them. */
+function dayMatches({ dayOfMonth, dayOfWeek }: ParsedCron, date: Date): boolean {
+	const inMonth = dayOfMonth.match(date.getUTCDate(), date)
+	const inWeek = dayOfWeek.match(date.getUTCDay() + 1, date)
+	return dayOfMonth.any || dayOfWeek.any ? inMonth && inWeek : inMonth || inWeek
 }
 
 export function createScheduledController(cron: string, scheduledTime: number): ScheduledController {

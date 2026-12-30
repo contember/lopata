@@ -383,6 +383,7 @@ Short overview of Cloudflare Workers features added in 2026. Each entry lists wh
 - ✅ `controller.type` — "scheduled"
 - ✅ Special cron aliases: @daily, @hourly, @weekly, @monthly, @yearly
 - ✅ Day/month names: MON-SUN, JAN-DEC
+- ✅ Ranges that wrap around (`SAT-SUN`, `22-2`); a day of month and a day of week together match either of them
 - ✅ Manual trigger: `GET /cdn-cgi/handler/scheduled?cron=<expr>`
 
 ### 1.16 Tail Handler

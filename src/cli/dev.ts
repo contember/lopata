@@ -17,6 +17,7 @@ import '../plugin'
 import path from 'node:path'
 import {
 	checkApiAccess,
+	checkEndpointAccess,
 	handleApiRequest,
 	setAcceptedHosts,
 	setDashboardConfig,
@@ -368,7 +369,8 @@ export async function run(ctx: CliContext, args: string[]) {
 	// Start server — one Bun.serve(), delegates to active generation
 	const port = earlyPort
 	const hostname = earlyHost
-	setAcceptedHosts([hostname])
+	// Containers may clone Artifacts repos through a configured host name.
+	setAcceptedHosts({ patterns: [hostname, ...URL.canParse(baseUrls.artifacts) ? [new URL(baseUrls.artifacts).hostname] : []] })
 
 	const server = Bun.serve({
 		port,
@@ -396,6 +398,9 @@ export async function run(ctx: CliContext, args: string[]) {
 			if (url.pathname.startsWith('/__dashboard')) {
 				return handleDashboardRequest(request)
 			}
+
+			const refused = checkEndpointAccess(url.pathname, request.headers)
+			if (refused) return refused
 
 			// Artifacts git HTTP backend (clone/fetch/push) — backed by `git http-backend`.
 			if (url.pathname.startsWith('/__artifacts/git/')) {

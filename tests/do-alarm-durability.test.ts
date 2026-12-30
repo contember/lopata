@@ -277,6 +277,37 @@ describe('alarms', () => {
 		expect(await object.storedAlarm()).toBeNull()
 	})
 
+	// The rollback of a transaction another request holds open takes the writes of the handler with it, so the alarm has to repeat.
+	test('an alarm the handler set while an unrelated transaction was open is not lost when it rolls back', async () => {
+		let runs = 0
+		const started = Promise.withResolvers<void>()
+		const opened = Promise.withResolvers<void>()
+		const handled = Promise.withResolvers<void>()
+		const release = Promise.withResolvers<void>()
+		const object = openObject(async storage => {
+			runs++
+			started.resolve()
+			await opened.promise
+			await storage.setAlarm(Date.now() + 60_000)
+			handled.resolve()
+		})
+		await object.schedule(Date.now() + 10)
+		await started.promise
+		const transaction = object.storages[0]?.transaction(async txn => {
+			await txn.put('unrelated', 1)
+			opened.resolve()
+			await release.promise
+			throw new Error('undo')
+		})
+		await handled.promise
+		await Bun.sleep(20)
+		release.resolve()
+		await expect(transaction).rejects.toThrow('undo')
+		await until(() => runs === 2)
+		await Bun.sleep(20)
+		expect(await object.storedAlarm()).not.toBeNull()
+	})
+
 	test('an alarm set for the very time of the handled one survives a rolled-back alarm write', async () => {
 		const due = Date.now() + 10
 		let runs = 0
